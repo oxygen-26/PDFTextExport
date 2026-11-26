@@ -1,0 +1,399 @@
+//! UI localization (Simplified Chinese / English / Japanese)
+//!
+//! Source strings are written in Chinese: `tr("打开 PDF")`, `trf("第 {} 页", &[&n])`.
+//! The Chinese text is the lookup key; shown as-is when no translation exists.
+//! `trf` placeholders: `{}` takes args in order, `{0}` `{1}` by index (allows reordering), `{{` `}}` are literal braces.
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lang {
+    Zh,
+    En,
+    Ja,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::Zh, Lang::En, Lang::Ja];
+
+    /// Language's own name (independent of UI language)
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Lang::Zh => "简体中文",
+            Lang::En => "English",
+            Lang::Ja => "日本語",
+        }
+    }
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set(lang: Lang) {
+    CURRENT.store(lang as u8, Ordering::Relaxed);
+}
+
+pub fn current() -> Lang {
+    match CURRENT.load(Ordering::Relaxed) {
+        1 => Lang::En,
+        2 => Lang::Ja,
+        _ => Lang::Zh,
+    }
+}
+
+/// Pick from Windows display language: Chinese -> zh, Japanese -> ja, else English
+pub fn system_lang() -> Lang {
+    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    match id & 0x3FF {
+        0x04 => Lang::Zh,
+        0x11 => Lang::Ja,
+        _ => Lang::En,
+    }
+}
+
+static INDEX: LazyLock<HashMap<&'static str, usize>> =
+    LazyLock::new(|| TABLE.iter().enumerate().map(|(i, row)| (row[0], i)).collect());
+
+/// Translate fixed text
+pub fn tr(zh: &'static str) -> &'static str {
+    let lang = current();
+    if lang == Lang::Zh {
+        return zh;
+    }
+    match INDEX.get(zh) {
+        Some(&i) => TABLE[i][lang as usize],
+        None => zh,
+    }
+}
+
+/// Translate and fill in args
+pub fn trf(zh: &'static str, args: &[&dyn Display]) -> String {
+    format_with(tr(zh), args)
+}
+
+fn format_with(pattern: &str, args: &[&dyn Display]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut next = 0;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '{' if chars.peek().map(|&(_, n)| n) == Some('{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek().map(|&(_, n)| n) == Some('}') => {
+                chars.next();
+                out.push('}');
+            }
+            '{' => {
+                let rest = &pattern[i + 1..];
+                let Some(end) = rest.find('}') else {
+                    out.push_str(&pattern[i..]);
+                    break;
+                };
+                let inner = &rest[..end];
+                let idx = if inner.is_empty() {
+                    next += 1;
+                    Some(next - 1)
+                } else {
+                    inner.parse::<usize>().ok()
+                };
+                match idx.and_then(|k| args.get(k)) {
+                    Some(a) => {
+                        let _ = write!(out, "{a}");
+                    }
+                    None => out.push_str(&pattern[i..i + end + 2]),
+                }
+                for _ in 0..rest[..=end].chars().count() {
+                    chars.next();
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// [Chinese source, English, Japanese]
+static TABLE: &[[&str; 3]] = &[
+    // ---- Top bar / settings
+    ["打开 PDF", "Open PDF", "PDF を開く"],
+    ["打开 Word / Excel", "Open Word / Excel", "Word / Excel を開く"],
+    ["系统未安装 OCR 语言包", "No OCR language pack installed", "OCR 言語パックが未インストール"],
+    ["设置", "Settings", "設定"],
+    ["界面语言", "Language", "表示言語"],
+    ["跟随系统", "System default", "システムに合わせる"],
+    ["OCR 清晰度（DPI）", "OCR resolution (DPI)", "OCR 解像度（DPI）"],
+    ["预览中显示文字框", "Show text boxes in preview", "プレビューに文字枠を表示"],
+    ["Excel：数字按数值写入", "Excel: write numbers as numeric values", "Excel：数字を数値として書き込む"],
+    ["切换到浅色", "Switch to light theme", "ライトテーマに切り替え"],
+    ["切换到深色", "Switch to dark theme", "ダークテーマに切り替え"],
+    ["最小化", "Minimize", "最小化"],
+    ["最大化", "Maximize", "最大化"],
+    ["向下还原", "Restore down", "元に戻す（縮小）"],
+    // ---- Page list
+    ["第 {} 页", "Page {}", "{} ページ"],
+    ["OCR · {} 行", "OCR · {} lines", "OCR · {} 行"],
+    ["无文字", "No text", "文字なし"],
+    ["{} 行", "{} lines", "{} 行"],
+    // ---- Extracted text
+    ["本页", "This page", "このページ"],
+    ["全部页", "All pages", "全ページ"],
+    ["清空", "Clear", "クリア"],
+    ["正则", "Regex", "正規表現"],
+    ["区分大小写", "Match case", "大文字と小文字を区別"],
+    ["仅取匹配", "Matches only", "一致部分のみ"],
+    ["取消选择", "Deselect", "選択解除"],
+    ["全选", "Select all", "すべて選択"],
+    ["复制全部", "Copy all", "すべてコピー"],
+    ["复制选中", "Copy selected", "選択をコピー"],
+    ["加入映射", "Add to mappings", "マッピングに追加"],
+    ["导出", "Export", "エクスポート"],
+    ["文本文件 (.txt)", "Text file (.txt)", "テキストファイル (.txt)"],
+    ["新 Word 文档 (.docx)", "New Word document (.docx)", "新しい Word 文書 (.docx)"],
+    ["新 Excel 表格 (.xlsx)", "New Excel workbook (.xlsx)", "新しい Excel ブック (.xlsx)"],
+    ["没有可导出的内容", "Nothing to export", "エクスポートする内容がありません"],
+    ["{}_提取.{}", "{}_extracted.{}", "{}_抽出.{}"],
+    ["已导出 {} 行", "Exported {} lines", "{} 行をエクスポートしました"],
+    ["导出失败：{}", "Export failed: {}", "エクスポートに失敗しました：{}"],
+    ["没有可复制的内容", "Nothing to copy", "コピーする内容がありません"],
+    ["已复制 {} 行到剪贴板", "Copied {} lines to the clipboard", "{} 行をクリップボードにコピーしました"],
+    ["正则错误：{}", "Regex error: {}", "正規表現エラー：{}"],
+    // ---- Fill mappings
+    ["填充映射", "Fill mappings", "入力マッピング"],
+    ["加入选中文字", "Add selected text", "選択した文字を追加"],
+    ["新增空行", "Add empty row", "空の行を追加"],
+    ["按规则提取", "Extract by rules", "ルールで抽出"],
+    ["规则提取完成：{} 项", "Rule extraction done: {} items", "ルール抽出完了：{} 件"],
+    ["模板", "Template", "テンプレート"],
+    ["保存为模板…", "Save as template…", "テンプレートとして保存…"],
+    ["载入模板…", "Load template…", "テンプレートを読み込む…"],
+    ["模板已载入", "Template loaded", "テンプレートを読み込みました"],
+    ["PDF Text Export 模板", "PDF Text Export template", "PDF Text Export テンプレート"],
+    ["填充模板.json", "fill-template.json", "入力テンプレート.json"],
+    ["模板已保存：{}", "Template saved: {}", "テンプレートを保存しました：{}"],
+    ["保存模板失败：{}", "Failed to save template: {}", "テンプレートの保存に失敗しました：{}"],
+    ["模板格式错误：{}", "Invalid template format: {}", "テンプレートの形式が正しくありません：{}"],
+    ["已按模板规则自动提取 {} 项", "Auto-extracted {} items using the template rules", "テンプレートのルールで {} 件を自動抽出しました"],
+    ["写入并另存为…", "Fill and save as…", "書き込んで名前を付けて保存…"],
+    ["向右", "Right", "右へ"],
+    ["向下", "Down", "下へ"],
+    ["启用", "On", "有効"],
+    ["类型", "Type", "種類"],
+    ["目标位置", "Target", "入力位置"],
+    ["原值", "Current", "元の値"],
+    ["写入值", "New value", "書き込む値"],
+    ["待指定", "Not set", "未指定"],
+    ["位置无效", "Invalid", "位置が無効"],
+    ["取值", "Use", "取得"],
+    ["删除", "Delete", "削除"],
+    ["可用位置不足，已添加 {}/{} 条", "Not enough free positions, added {}/{}", "空き位置が足りません。{}/{} 件を追加しました"],
+    ["已添加 {} 条映射", "Added {} mappings", "{} 件のマッピングを追加しました"],
+    ["（空）", "(empty)", "（空）"],
+    ["请先打开要填入的 Word / Excel 文件", "Open the Word / Excel file to fill in first", "先に入力先の Word / Excel ファイルを開いてください"],
+    ["{}_已填充.{}", "{}_filled.{}", "{}_入力済み.{}"],
+    ["写入完成：成功 {} / {} 条", "Done: {} / {} written", "書き込み完了：成功 {} / {} 件"],
+    ["写入失败", "Writing failed", "書き込みに失敗しました"],
+    // ---- PDF preview
+    ["上一页", "Previous page", "前のページ"],
+    ["下一页", "Next page", "次のページ"],
+    ["缩小", "Zoom out", "縮小"],
+    ["恢复适应宽度", "Fit to width", "幅に合わせる"],
+    ["放大", "Zoom in", "拡大"],
+    ["文字框", "Text boxes", "文字枠"],
+    ["原生文字", "Native text", "埋め込みテキスト"],
+    ["本页强制 OCR", "Force OCR on this page", "このページを強制 OCR"],
+    ["重新提取", "Re-extract", "再抽出"],
+    ["正在渲染…", "Rendering…", "描画中…"],
+    ["第 {} 页：{}", "Page {}: {}", "{} ページ：{}"],
+    // ---- Target document
+    ["关闭目标文档", "Close target document", "入力先ドキュメントを閉じる"],
+    ["重新载入", "Reload", "再読み込み"],
+    ["打开原文件", "Open original", "元のファイルを開く"],
+    ["{}  ·  映射 #{}\n原值：{}\n新值：{}", "{}  ·  mapping #{}\nCurrent: {}\nNew: {}", "{}  ·  マッピング #{}\n元の値：{}\n新しい値：{}"],
+    ["文末追加", "Append at end", "末尾に追加"],
+    ["表格 {}", "Table {}", "表 {}"],
+    ["表格{} 第{}行 第{}列\n{}", "Table {} row {} column {}\n{}", "表{} {}行 {}列\n{}"],
+    ["……（仅预览前 800 段）", "… (only the first 800 paragraphs are previewed)", "……（先頭 800 段落のみプレビュー）"],
+    ["仅支持 .docx / .xlsx / .xlsm", "Only .docx / .xlsx / .xlsm are supported", ".docx / .xlsx / .xlsm のみ対応"],
+    ["不支持的文件：{}", "Unsupported file: {}", "未対応のファイル：{}"],
+    // ---- Dialogs / status bar
+    ["需要密码", "Password required", "パスワードが必要です"],
+    ["密码错误，请重试", "Wrong password, please try again", "パスワードが違います。もう一度入力してください"],
+    ["输入 PDF 打开密码", "Enter the PDF password", "PDF のパスワードを入力"],
+    ["打开", "Open", "開く"],
+    ["取消", "Cancel", "キャンセル"],
+    ["打开文件", "Open file", "ファイルを開く"],
+    ["打开所在文件夹", "Show in folder", "フォルダーを開く"],
+    ["关闭", "Close", "閉じる"],
+    ["目标文档", "Target document", "入力先ドキュメント"],
+    // ---- Mapping kinds
+    ["单元格", "Cell", "セル"],
+    ["文本替换", "Replace text", "テキスト置換"],
+    ["表格单元格", "Table cell", "表のセル"],
+    ["末尾追加", "Append", "末尾に追加"],
+    ["如 Sheet1!B3 或 B3", "e.g. Sheet1!B3 or B3", "例：Sheet1!B3 または B3"],
+    ["如 {{姓名}}", "e.g. {{Name}}", "例：{{氏名}}"],
+    ["表格,行,列 如 1,2,3", "table,row,col e.g. 1,2,3", "表,行,列 例：1,2,3"],
+    ["（无需填写）", "(not needed)", "（入力不要）"],
+    // ---- Word
+    ["无法打开文件：{}", "Cannot open file: {}", "ファイルを開けません：{}"],
+    ["不是有效的 docx 文件：{}", "Not a valid docx file: {}", "有効な docx ファイルではありません：{}"],
+    ["docx 中缺少 word/document.xml", "word/document.xml is missing from the docx", "docx に word/document.xml がありません"],
+    ["{} 处匹配", "{} matches", "{} 件一致"],
+    ["（文末）", "(end of document)", "（文末）"],
+    ["文档中没有第 {} 个表格", "The document has no table {}", "文書に {} 番目の表がありません"],
+    ["表格 {} 没有第 {} 行", "Table {} has no row {}", "表 {} に {} 行目がありません"],
+    ["表格 {} 第 {} 行没有第 {} 列", "Table {} row {} has no column {}", "表 {} の {} 行目に {} 列目がありません"],
+    ["✔ 替换「{}」{} 处", "✔ Replaced “{}” {} times", "✔「{}」を {} 箇所置換"],
+    ["✘ 未找到「{}」", "✘ “{}” not found", "✘「{}」が見つかりません"],
+    ["✘ 表格位置无效「{}」", "✘ Invalid table position “{}”", "✘ 表の位置が無効です「{}」"],
+    ["✔ 表格{} 第{}行第{}列", "✔ Table {} row {} column {}", "✔ 表{} {}行{}列"],
+    ["✔ 文末追加 1 条", "✔ Appended 1 item at the end", "✔ 末尾に 1 件追加"],
+    ["✘ Excel 映射不能写入 Word", "✘ Excel mappings cannot be written to Word", "✘ Excel のマッピングは Word に書き込めません"],
+    ["无法写入：{}", "Cannot write: {}", "書き込めません：{}"],
+    ["无法覆盖目标文件（是否正在被 Word/Excel 打开？）：{}", "Cannot overwrite the target file (is it open in Word/Excel?): {}", "出力先ファイルを上書きできません（Word/Excel で開いていませんか？）：{}"],
+    ["保存失败：{}", "Save failed: {}", "保存に失敗しました：{}"],
+    // ---- Excel
+    ["无法读取 Excel：{}", "Cannot read Excel file: {}", "Excel を読み込めません：{}"],
+    ["✘ 「{}」不是 Excel 单元格映射", "✘ “{}” is not an Excel cell mapping", "✘「{}」は Excel のセルマッピングではありません"],
+    ["✘ 单元格地址无效「{}」", "✘ Invalid cell address “{}”", "✘ セル番地が無効です「{}」"],
+    ["✘ 工作表不存在「{}」", "✘ Sheet not found “{}”", "✘ シートがありません「{}」"],
+    ["保存 Excel 失败：{}", "Failed to save Excel file: {}", "Excel の保存に失敗しました：{}"],
+    ["创建工作表失败", "Failed to create worksheet", "ワークシートの作成に失敗しました"],
+    ["页码", "Page", "ページ"],
+    ["来源", "Source", "ソース"],
+    ["文本", "Text", "テキスト"],
+    // ---- PDF / OCR
+    ["无法创建目录 {}: {}", "Cannot create directory {}: {}", "ディレクトリを作成できません {}: {}"],
+    ["无法写出 pdfium 组件: {}", "Cannot write the pdfium component: {}", "pdfium コンポーネントを書き出せません: {}"],
+    ["加载 pdfium 失败: {}", "Failed to load pdfium: {}", "pdfium の読み込みに失敗しました: {}"],
+    ["渲染失败: {}", "Rendering failed: {}", "描画に失敗しました: {}"],
+    ["读取页面失败: {}", "Failed to read page: {}", "ページの読み込みに失敗しました: {}"],
+    ["OCR 未识别到文字，已保留原生文字", "OCR found no text, kept the native text", "OCR で文字を認識できなかったため、埋め込みテキストを使用"],
+    ["无法打开 PDF：{}", "Cannot open PDF: {}", "PDF を開けません：{}"],
+    ["无法启动工作线程", "Cannot start worker thread", "ワーカースレッドを起動できません"],
+    ["系统未安装任何 OCR 语言包（设置 → 时间和语言 → 语言 → 添加语言并勾选“光学字符识别”）", "No OCR language pack is installed (Settings → Time & language → Language → add a language with “Optical character recognition”)", "OCR 言語パックがインストールされていません（設定 → 時刻と言語 → 言語 → 言語を追加して「光学式文字認識」を選択）"],
+    ["无法使用 OCR 语言 {}，请确认已安装该语言的 OCR 组件", "Cannot use OCR language {}; make sure its OCR component is installed", "OCR 言語 {} を使用できません。その言語の OCR コンポーネントがインストールされているか確認してください"],
+    // ---- Redesigned UI
+    ["搜索", "Search", "検索"],
+    ["自动", "Auto", "自動"],
+    ["总是", "Always", "常に"],
+    ["不使用", "Off", "オフ"],
+    ["{}（未安装）", "{} (not installed)", "{}（未インストール）"],
+    ["OCR 语言", "OCR language", "OCR 言語"],
+    ["提取规则", "Rule", "抽出ルール"],
+    ["松开以打开", "Release to open", "離して開く"],
+    ["已添加映射", "Mapping added", "マッピングを追加しました"],
+    // ---- About / updates
+    ["关于", "About", "このアプリについて"],
+    ["检查更新", "Check for updates", "更新を確認"],
+    ["正在检查…", "Checking…", "確認中…"],
+    ["开源许可", "Open-source licenses", "オープンソースライセンス"],
+    ["启动时自动检查更新", "Check for updates on startup", "起動時に更新を確認"],
+    ["新版本 v{}", "New version v{}", "新バージョン v{}"],
+    ["正在下载更新…", "Downloading update…", "更新をダウンロード中…"],
+    ["重启以完成更新", "Restart to update", "再起動して更新"],
+    ["发现新版本 v{}", "New version v{} available", "新バージョン v{} があります"],
+    ["当前版本 v{}", "Current version v{}", "現在のバージョン v{}"],
+    ["后台下载", "Continue in background", "バックグラウンドで続行"],
+    ["立即更新", "Update now", "今すぐ更新"],
+    ["查看发布页", "Release page", "リリースページ"],
+    ["稍后", "Later", "後で"],
+    ["v{} 已下载完成", "v{} is ready", "v{} の準備ができました"],
+    ["重启程序后即可使用新版本。", "Restart the app to use the new version.", "アプリを再起動すると新しいバージョンが使えます。"],
+    ["立即重启", "Restart now", "今すぐ再起動"],
+    ["已是最新版本（v{}）", "You're up to date (v{})", "最新バージョンです（v{}）"],
+    ["检查更新失败：{}", "Update check failed: {}", "更新の確認に失敗しました：{}"],
+    ["更新失败：{}", "Update failed: {}", "更新に失敗しました：{}"],
+    ["发布缺少校验文件", "The release has no checksum", "リリースにチェックサムがありません"],
+    ["下载的文件校验失败", "Downloaded file failed verification", "ダウンロードしたファイルの検証に失敗しました"],
+    ["找不到程序所在目录", "Can't find the program folder", "プログラムのフォルダーが見つかりません"],
+    ["无法写入程序目录（{}），请手动下载新版本", "Can't write to the program folder ({}); please download the new version manually", "プログラムのフォルダーに書き込めません（{}）。新しいバージョンを手動でダウンロードしてください"],
+    ["无法替换程序文件：{}", "Can't replace the program file: {}", "プログラムファイルを置き換えられません：{}"],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn placeholders(s: &str) -> usize {
+        s.replace("{{", "").replace("}}", "").matches('{').count()
+    }
+
+    /// Collect `tr("...")` / `trf("...")` literals from source (simple unescape)
+    fn keys_in(src: &str) -> Vec<String> {
+        let mut out = vec![];
+        for pat in ["tr(\"", "trf(\""] {
+            let mut rest = src;
+            while let Some(p) = rest.find(pat) {
+                let ok = p == 0 || !rest[..p].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+                rest = &rest[p + pat.len()..];
+                if !ok {
+                    continue;
+                }
+                let mut s = String::new();
+                let mut it = rest.chars();
+                while let Some(c) = it.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => match it.next() {
+                            Some('n') => s.push('\n'),
+                            Some(o) => s.push(o),
+                            None => {}
+                        },
+                        _ => s.push(c),
+                    }
+                }
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_key_translated() {
+        let sources = [
+            include_str!("app.rs"),
+            include_str!("model.rs"),
+            include_str!("docx.rs"),
+            include_str!("xlsx.rs"),
+            include_str!("pdf.rs"),
+            include_str!("ocr.rs"),
+            include_str!("update.rs"),
+        ];
+        let mut missing = vec![];
+        for src in sources {
+            for k in keys_in(src) {
+                if !INDEX.contains_key(k.as_str()) {
+                    missing.push(k);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "缺少译文: {missing:#?}");
+    }
+
+    #[test]
+    fn table_consistent() {
+        let mut seen = std::collections::HashSet::new();
+        for row in TABLE {
+            assert!(seen.insert(row[0]), "重复的键: {}", row[0]);
+            let n = placeholders(row[0]);
+            for t in &row[1..] {
+                assert!(!t.is_empty());
+                assert_eq!(placeholders(t), n, "占位符数量不一致: {} => {}", row[0], t);
+            }
+        }
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(format_with("第 {} 页：{}", &[&3, &"x"]), "第 3 页：x");
+        assert_eq!(format_with("{1} then {0}", &[&"a", &"b"]), "b then a");
+        assert_eq!(format_with("如 {{姓名}} {}", &[&1]), "如 {姓名} 1");
+        assert_eq!(format_with("{} {}", &[&1]), "1 {}");
+    }
+}

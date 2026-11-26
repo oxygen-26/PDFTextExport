@@ -1,0 +1,2485 @@
+//! Main UI
+use crate::docx::{self, Block, PLACEHOLDER_RE, WordDoc};
+use crate::icons::{self, Icon, WinCtl};
+use crate::model::*;
+use crate::pdf::{self, Cmd, Evt, Worker};
+use crate::theme::{self, Palette, palette};
+use crate::xlsx::{self, ExcelDoc};
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextureHandle, Vec2, text::LayoutJob,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use crate::i18n::{self, Lang, tr, trf};
+
+// ---------------------------------------------------------------- Data
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct Prefs {
+    dark: bool,
+    ocr: OcrSettings,
+    numeric: bool,
+    fill_down: bool,
+    show_boxes: bool,
+    last_dir: Option<PathBuf>,
+    /// UI language; None follows the system
+    lang: Option<Lang>,
+    /// Check GitHub Releases for a new version on startup
+    auto_update: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { dark: true, ocr: OcrSettings::default(), numeric: true, fill_down: true, show_boxes: true, last_dir: None, lang: None, auto_update: true }
+    }
+}
+
+/// Open-source license notices, embedded so the standalone (OTA-updated) exe carries them
+static THIRD_PARTY_LICENSES: &str = include_str!("../THIRD_PARTY_LICENSES.txt");
+static OWN_LICENSE: &str = include_str!("../../LICENSE");
+
+fn show_licenses() -> Result<(), String> {
+    let path = std::env::temp_dir().join("PDFTextExport-licenses.txt");
+    let text = format!("PDF Text Export v{}\n\n{OWN_LICENSE}\n\n{THIRD_PARTY_LICENSES}", crate::update::CURRENT);
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    open_external(&path);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PageState {
+    size: (f32, f32),
+    lines: Vec<TextLine>,
+    done: bool,
+    ocr_lang: Option<String>,
+    note: Option<String>,
+}
+
+enum Target {
+    Word { path: PathBuf, doc: WordDoc },
+    Excel { path: PathBuf, doc: ExcelDoc, sheet: usize },
+}
+
+impl Target {
+    fn path(&self) -> &Path {
+        match self {
+            Target::Word { path, .. } | Target::Excel { path, .. } => path,
+        }
+    }
+    fn is_excel(&self) -> bool {
+        matches!(self, Target::Excel { .. })
+    }
+}
+
+#[derive(Clone)]
+enum Pick {
+    Excel { sheet: usize, col: u32, row: u32 },
+    Placeholder(usize),
+    Table { t: usize, r: usize, c: usize },
+    Append,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum CenterTab {
+    Pdf,
+    Target,
+}
+
+/// A visible line in the text list. Hits are kept sorted by (page, idx).
+struct Hit {
+    page: usize,
+    idx: usize,
+    /// Extracted value ("match only" mode); None means the whole line text
+    value: Option<String>,
+    spans: Vec<(usize, usize)>,
+}
+
+#[derive(PartialEq, Clone)]
+struct FilterKey {
+    q: String,
+    regex: bool,
+    case: bool,
+    extract: bool,
+    all_pages: bool,
+    page: usize,
+}
+
+struct HitsCache {
+    key: FilterKey,
+    /// Compiled filter; None with a non-empty query means the regex is invalid
+    re: Option<Regex>,
+    hits: Vec<Hit>,
+}
+
+/// Append the hits of one page to `out`
+fn collect_page_hits(lines: &[TextLine], page: usize, q_empty: bool, re: Option<&Regex>, extract: bool, out: &mut Vec<Hit>) {
+    for (idx, line) in lines.iter().enumerate() {
+        match re {
+            None if !q_empty => {}
+            None => out.push(Hit { page, idx, value: None, spans: vec![] }),
+            Some(re) => {
+                let mut spans = Vec::new();
+                for caps in re.captures_iter(&line.text) {
+                    let m = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap());
+                    if m.start() != m.end() {
+                        spans.push((m.start(), m.end()));
+                    }
+                }
+                if !spans.is_empty() {
+                    let value = extract.then(|| spans.iter().map(|&(s, e)| &line.text[s..e]).collect::<Vec<_>>().join(" "));
+                    out.push(Hit { page, idx, value, spans });
+                }
+            }
+        }
+    }
+}
+
+struct Toast {
+    text: String,
+    err: bool,
+    until: f64,
+}
+
+struct Report {
+    title: String,
+    lines: Vec<String>,
+    out: Option<PathBuf>,
+}
+
+pub struct App {
+    prefs: Prefs,
+    worker: Worker,
+    ocr_langs: Vec<(String, String)>,
+    /// Title bar rect and the interactive controls inside it, published to chrome.rs at frame end
+    caption: (Rect, Vec<Rect>),
+
+    pdf_path: Option<PathBuf>,
+    doc_id: u64,
+    pages: Vec<PageState>,
+    current: usize,
+    textures: HashMap<usize, (u32, TextureHandle)>,
+    pending_render: HashMap<usize, u32>,
+    processing: bool,
+    zoom: f32,
+    drag_start: Option<Pos2>,
+    flash: Option<(usize, usize, f64)>,
+    scroll_to_hit: bool,
+
+    selected: BTreeSet<(usize, usize)>,
+    anchor: Option<usize>,
+    filter: String,
+    filter_regex: bool,
+    filter_case: bool,
+    filter_extract: bool,
+    filter_all: bool,
+    filter_error: Option<String>,
+    hits_cache: Option<HitsCache>,
+
+    target: Option<Target>,
+    /// Word preview: last measured height per block, to skip laying out off-screen blocks
+    word_heights: Vec<f32>,
+    word_heights_width: f32,
+    mappings: Vec<Mapping>,
+    active: Option<usize>,
+    tab: CenterTab,
+
+    toasts: Vec<Toast>,
+    password: Option<(PathBuf, String, bool)>,
+    report: Option<Report>,
+    pending_rules: bool,
+    updater: crate::update::Updater,
+}
+
+// ---------------------------------------------------------------- Helpers
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+fn ext_of(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
+}
+
+fn sheet_ref(name: &str) -> String {
+    if name.chars().all(|c| c.is_alphanumeric() || c == '_') && !name.is_empty() {
+        name.to_string()
+    } else {
+        format!("'{}'", name.replace('\'', "''"))
+    }
+}
+
+fn open_external(p: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+}
+
+fn reveal(p: &Path) {
+    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();
+}
+
+/// Small tag: neutral gray background, tintable text
+fn badge(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    badge_max(ui, text, color, f32::INFINITY)
+}
+
+/// Badge limited to `max_w` (including padding); overflowing text is elided with "…"
+fn badge_max(ui: &mut egui::Ui, text: &str, color: Color32, max_w: f32) -> egui::Response {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), FontId::proportional(11.0), color);
+    job.wrap = egui::text::TextWrapping { max_width: (max_w - 12.0).max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.painter().layout_job(job);
+    let size = galley.size() + egui::vec2(12.0, 6.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), ui.visuals().faint_bg_color);
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), ui.visuals().widgets.noninteractive.bg_stroke, StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Btn {
+    Primary,
+    Secondary,
+}
+
+/// Button with optional leading icon
+fn button(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, kind: Btn, dark: bool) -> egui::Response {
+    let p = palette(dark);
+    let h = ui.spacing().interact_size.y;
+    let enabled = ui.is_enabled();
+    let text_col = match kind {
+        Btn::Primary => Color32::WHITE,
+        Btn::Secondary => ui.visuals().strong_text_color(),
+    };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.0), text_col);
+    let icon_w = if icon.is_some() { 15.0 + 6.0 } else { 0.0 };
+    let w = galley.size().x + icon_w + 24.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
+    let hot = enabled && resp.hovered();
+    let down = enabled && resp.is_pointer_button_down_on();
+    let v = ui.visuals();
+    let r = CornerRadius::same(8);
+    match kind {
+        Btn::Primary => {
+            let mut fill = p.accent;
+            if down {
+                fill = fill.lerp_to_gamma(Color32::BLACK, 0.12);
+            } else if hot {
+                fill = fill.lerp_to_gamma(Color32::WHITE, 0.10);
+            }
+            ui.painter().rect_filled(rect, r, fill);
+        }
+        Btn::Secondary => {
+            let w = if down { &v.widgets.active } else if hot { &v.widgets.hovered } else { &v.widgets.inactive };
+            ui.painter().rect_filled(rect, r, w.weak_bg_fill);
+            ui.painter().rect_stroke(rect, r, w.bg_stroke, StrokeKind::Inside);
+        }
+    }
+    let mut x = rect.left() + 12.0;
+    if let Some(ic) = icon {
+        icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(x + 7.5, rect.center().y), Vec2::splat(15.0)), ic, text_col);
+        x += icon_w;
+    }
+    ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, text_col);
+    if !enabled {
+        ui.painter().rect_filled(rect, r, p.card.gamma_multiply(0.55));
+    }
+    resp
+}
+
+fn primary_button(ui: &mut egui::Ui, text: &str, dark: bool) -> egui::Response {
+    button(ui, None, text, Btn::Primary, dark)
+}
+
+/// Card surface for panels
+fn card_frame(p: &Palette, outer: egui::Margin) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(10))
+        .outer_margin(outer)
+}
+
+/// Segmented control (pill track, raised selected segment).
+/// `icon_only`: show only the icon, label becomes the tooltip.
+fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, opts: &[(T, Option<Icon>, &str)], icon_only: bool, dark: bool) -> bool {
+    let p = palette(dark);
+    let h = ui.spacing().interact_size.y;
+    let inset = 3.0;
+    let font = FontId::proportional(13.0);
+    let segs: Vec<(Option<std::sync::Arc<egui::Galley>>, f32)> = opts
+        .iter()
+        .map(|(_, ic, t)| {
+            if icon_only && ic.is_some() {
+                (None, h - inset * 2.0 + 4.0)
+            } else {
+                let g = ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::PLACEHOLDER);
+                let w = g.size().x + 24.0 + if ic.is_some() { 20.0 } else { 0.0 };
+                (Some(g), w)
+            }
+        })
+        .collect();
+    let total = segs.iter().map(|s| s.1).sum::<f32>() + inset * 2.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(9), p.track);
+    let mut x = rect.left() + inset;
+    let mut changed = false;
+    for (k, ((v, ic, label), (g, w))) in opts.iter().zip(segs).enumerate() {
+        let r = Rect::from_min_size(egui::pos2(x, rect.top() + inset), egui::vec2(w, h - inset * 2.0));
+        let mut resp = ui.interact(r, ui.scope_id().with((id, k)), Sense::click());
+        let sel = *value == *v;
+        if sel {
+            ui.painter().rect_filled(r.translate(egui::vec2(0.0, 0.5)), CornerRadius::same(7), Color32::from_black_alpha(if dark { 60 } else { 18 }));
+            ui.painter().rect_filled(r, CornerRadius::same(7), p.seg_on);
+        }
+        let col = if sel {
+            ui.visuals().strong_text_color()
+        } else if resp.hovered() {
+            ui.visuals().text_color()
+        } else {
+            p.muted
+        };
+        match (ic, g) {
+            (Some(ic), None) => icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(15.0)), *ic, col),
+            (ic, Some(g)) => {
+                let content_w = g.size().x + if ic.is_some() { 20.0 } else { 0.0 };
+                let mut gx = r.center().x - content_w / 2.0;
+                if let Some(ic) = ic {
+                    icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(gx + 7.0, r.center().y), Vec2::splat(14.0)), *ic, col);
+                    gx += 20.0;
+                }
+                ui.painter().galley(egui::pos2(gx, r.center().y - g.size().y / 2.0), g, col);
+            }
+            (None, None) => {}
+        }
+        if icon_only {
+            resp = resp.on_hover_text(*label);
+        }
+        if resp.clicked() && !sel {
+            *value = *v;
+            changed = true;
+        }
+        x += w;
+    }
+    changed
+}
+
+/// Compact text toggle inside the search field (.* / Aa / $1)
+fn chip_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str, dark: bool) {
+    let p = palette(dark);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::monospace(12.0), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 10.0, 22.0), Sense::click());
+    if *on {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), p.accent_soft);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let col = if *on { p.accent } else if resp.hovered() { ui.visuals().text_color() } else { p.muted };
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, col);
+    if resp.on_hover_text(tip).clicked() {
+        *on = !*on;
+    }
+}
+
+/// Thin vertical divider for toolbars
+/// Lightweight spinner: asks for ~30 fps instead of a repaint every frame like `ui.spinner()`,
+/// which kept the whole UI redrawing at full refresh rate during long OCR runs.
+fn spinner(ui: &mut egui::Ui, color: Color32) {
+    let size = ui.spacing().interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let t = ui.input(|i| i.time) as f32;
+    let r = rect.height() / 2.5;
+    let start = t * 5.0;
+    let points: Vec<Pos2> = (0..=20)
+        .map(|i| rect.center() + Vec2::angled(start + i as f32 / 20.0 * std::f32::consts::PI * 1.5) * r)
+        .collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+fn vdivider(ui: &mut egui::Ui, dark: bool) {
+    let p = palette(dark);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(9.0, 18.0), Sense::hover());
+    ui.painter().line_segment([rect.center_top(), rect.center_bottom()], Stroke::new(1.0, p.border));
+}
+
+// ---------------------------------------------------------------- App
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        i18n::set(prefs.lang.unwrap_or_else(i18n::system_lang));
+        theme::apply(&cc.egui_ctx, prefs.dark);
+        let worker = pdf::spawn(cc.egui_ctx.clone());
+        let _ = worker.tx.send(Cmd::SetOcr(prefs.ocr.clone()));
+        crate::ocr::init_thread();
+        let ocr_langs = crate::ocr::available_languages();
+        let mut app = Self {
+            prefs,
+            worker,
+            ocr_langs,
+            caption: (Rect::NOTHING, Vec::new()),
+            pdf_path: None,
+            doc_id: 0,
+            pages: vec![],
+            current: 0,
+            textures: HashMap::new(),
+            pending_render: HashMap::new(),
+            processing: false,
+            zoom: 1.0,
+            drag_start: None,
+            flash: None,
+            scroll_to_hit: false,
+            selected: BTreeSet::new(),
+            anchor: None,
+            filter: String::new(),
+            filter_regex: false,
+            filter_case: false,
+            filter_extract: false,
+            filter_all: true,
+            filter_error: None,
+            hits_cache: None,
+            target: None,
+            word_heights: vec![],
+            word_heights_width: 0.0,
+            mappings: vec![],
+            active: None,
+            tab: CenterTab::Pdf,
+            toasts: vec![],
+            password: None,
+            report: None,
+            pending_rules: false,
+            updater: crate::update::Updater::new(),
+        };
+        crate::update::cleanup();
+        // Dev builds would always see the published release as "newer"
+        if app.prefs.auto_update && !cfg!(debug_assertions) {
+            app.updater.check(&cc.egui_ctx, false);
+        }
+        // Open from command line / file dropped on the exe
+        for arg in std::env::args().skip(1) {
+            app.open_any(PathBuf::from(arg));
+        }
+        app
+    }
+
+    fn toast(&mut self, text: impl Into<String>, err: bool, now: f64) {
+        self.toasts.push(Toast { text: text.into(), err, until: now + if err { 6.0 } else { 3.5 } });
+    }
+
+    fn now(ctx: &egui::Context) -> f64 {
+        ctx.input(|i| i.time)
+    }
+
+    fn remember_dir(&mut self, p: &Path) {
+        self.prefs.last_dir = p.parent().map(|d| d.to_path_buf());
+    }
+
+    fn dialog(&self) -> rfd::FileDialog {
+        let d = rfd::FileDialog::new();
+        match &self.prefs.last_dir {
+            Some(dir) if dir.exists() => d.set_directory(dir),
+            _ => d,
+        }
+    }
+
+    // ------------------------------------------------ File open
+
+    fn open_any(&mut self, p: PathBuf) {
+        match ext_of(&p).as_str() {
+            "pdf" => self.open_pdf(p, None),
+            "docx" | "xlsx" | "xlsm" => {
+                let _ = self.open_target(p);
+            }
+            "json" => {
+                let _ = self.load_template(&p);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_pdf(&mut self, p: PathBuf, password: Option<String>) {
+        self.remember_dir(&p);
+        let _ = self.worker.tx.send(Cmd::SetOcr(self.prefs.ocr.clone()));
+        let _ = self.worker.tx.send(Cmd::Open { path: p, password });
+        self.processing = true;
+    }
+
+    fn open_target(&mut self, p: PathBuf) -> Result<(), String> {
+        self.remember_dir(&p);
+        let t = match ext_of(&p).as_str() {
+            "docx" => Target::Word { doc: docx::load(&p)?, path: p },
+            "xlsx" | "xlsm" => Target::Excel { doc: xlsx::load(&p)?, path: p, sheet: 0 },
+            _ => return Err(tr("仅支持 .docx / .xlsx / .xlsm").into()),
+        };
+        // Adjust mapping kinds when the document type changes
+        let excel = t.is_excel();
+        for m in &mut self.mappings {
+            if excel && m.kind != FillKind::ExcelCell {
+                m.kind = FillKind::ExcelCell;
+                m.target.clear();
+            } else if !excel && m.kind == FillKind::ExcelCell {
+                m.kind = FillKind::WordReplace;
+                m.target.clear();
+            }
+        }
+        self.target = Some(t);
+        self.word_heights.clear();
+        self.tab = CenterTab::Target;
+        Ok(())
+    }
+
+    fn reload_target(&mut self) {
+        if let Some(t) = &self.target {
+            let p = t.path().to_path_buf();
+            let sheet = if let Target::Excel { sheet, .. } = t { *sheet } else { 0 };
+            if self.open_target(p).is_ok() {
+                if let Some(Target::Excel { sheet: s, doc, .. }) = &mut self.target {
+                    *s = sheet.min(doc.sheets.len().saturating_sub(1));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------ Events
+
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        let now = Self::now(ctx);
+        while let Ok(evt) = self.worker.rx.try_recv() {
+            match evt {
+                Evt::Opened { doc_id, path, sizes } => {
+                    self.doc_id = doc_id;
+                    self.pages = sizes.into_iter().map(|s| PageState { size: s, ..Default::default() }).collect();
+                    self.pdf_path = Some(path);
+                    self.current = 0;
+                    self.textures.clear();
+                    self.pending_render.clear();
+                    self.selected.clear();
+                    self.anchor = None;
+                    self.hits_cache = None;
+                    self.tab = CenterTab::Pdf;
+                    self.pending_rules = self.mappings.iter().any(|m| !m.rule.trim().is_empty());
+                }
+                Evt::NeedPassword { path, wrong } => {
+                    self.processing = false;
+                    self.password = Some((path, String::new(), wrong));
+                }
+                Evt::Page { doc_id, page, lines, ocr_lang, note } => {
+                    if doc_id != self.doc_id {
+                        continue;
+                    }
+                    if let Some(ps) = self.pages.get_mut(page) {
+                        ps.lines = lines;
+                        ps.done = true;
+                        ps.ocr_lang = ocr_lang;
+                        if let Some(n) = &note {
+                            self.toasts.push(Toast { text: trf("第 {} 页：{}", &[&(page + 1), &n]), err: true, until: now + 6.0 });
+                        }
+                        ps.note = note;
+                    }
+                    self.selected.retain(|(p, _)| *p != page);
+                    self.update_page_hits(page);
+                }
+                Evt::Rendered { doc_id, page, width, image } => {
+                    if doc_id != self.doc_id {
+                        continue;
+                    }
+                    // A newer, different size may still be on its way
+                    if self.pending_render.get(&page) == Some(&width) {
+                        self.pending_render.remove(&page);
+                    }
+                    let cur = self.current;
+                    if page.abs_diff(cur) > 1 {
+                        continue;
+                    }
+                    let tex = ctx.load_texture(format!("page-{doc_id}-{page}"), image, egui::TextureOptions::LINEAR);
+                    self.textures.insert(page, (width, tex));
+                    // Keep only the visible page and its neighbours to limit VRAM
+                    self.textures.retain(|p, _| p.abs_diff(cur) <= 1);
+                }                Evt::Finished { doc_id } => {
+                    if doc_id == self.doc_id {
+                        self.processing = false;
+                        if self.pending_rules {
+                            self.pending_rules = false;
+                            let n = self.apply_rules();
+                            if n > 0 {
+                                self.toast(trf("已按模板规则自动提取 {} 项", &[&n]), false, now);
+                            }
+                        }
+                    }
+                }
+                Evt::Error(e) => {
+                    self.processing = false;
+                    self.toast(e, true, now);
+                }
+            }
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let now = Self::now(ctx);
+        for p in dropped {
+            match ext_of(&p).as_str() {
+                "pdf" => self.open_pdf(p, None),
+                "docx" | "xlsx" | "xlsm" => {
+                    if let Err(e) = self.open_target(p) {
+                        self.toast(e, true, now);
+                    }
+                }
+                "json" => {
+                    if let Err(e) = self.load_template(&p) {
+                        self.toast(e, true, now);
+                    }
+                }
+                _ => self.toast(trf("不支持的文件：{}", &[&(file_name(&p))]), true, now),
+            }
+        }
+    }
+
+    // ------------------------------------------------ Filter
+
+    fn compute_hits(&mut self) {
+        let unchanged = self.hits_cache.as_ref().is_some_and(|c| {
+            let k = &c.key;
+            k.q == self.filter
+                && k.regex == self.filter_regex
+                && k.case == self.filter_case
+                && k.extract == self.filter_extract
+                && k.all_pages == self.filter_all
+                && (k.all_pages || k.page == self.current)
+        });
+        if unchanged {
+            return;
+        }
+        let key = FilterKey {
+            q: self.filter.clone(),
+            regex: self.filter_regex,
+            case: self.filter_case,
+            extract: self.filter_extract,
+            all_pages: self.filter_all,
+            page: self.current,
+        };
+        self.filter_error = None;
+        let q = self.filter.trim();
+        let re = if q.is_empty() {
+            None
+        } else {
+            let pat = if self.filter_regex { q.to_string() } else { regex::escape(q) };
+            let pat = if self.filter_case { pat } else { format!("(?i){pat}") };
+            match Regex::new(&pat) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    self.filter_error = Some(trf("正则错误：{}", &[&(e.to_string().lines().last().unwrap_or(""))]));
+                    None
+                }
+            }
+        };
+        let mut hits = Vec::new();
+        let q_empty = q.is_empty();
+        for (pi, ps) in self.pages.iter().enumerate() {
+            if self.filter_all || pi == self.current {
+                collect_page_hits(&ps.lines, pi, q_empty, re.as_ref(), self.filter_extract, &mut hits);
+            }
+        }
+        self.hits_cache = Some(HitsCache { key, re, hits });
+    }
+
+    /// A page's text arrived: recompute only that page's hits (instead of the whole document)
+    fn update_page_hits(&mut self, page: usize) {
+        let Some(cache) = &mut self.hits_cache else { return };
+        if !cache.key.all_pages && cache.key.page != page {
+            return;
+        }
+        let Some(ps) = self.pages.get(page) else { return };
+        let mut fresh = Vec::new();
+        let q_empty = cache.key.q.trim().is_empty();
+        collect_page_hits(&ps.lines, page, q_empty, cache.re.as_ref(), cache.key.extract, &mut fresh);
+        let lo = cache.hits.partition_point(|h| h.page < page);
+        let hi = cache.hits.partition_point(|h| h.page <= page);
+        cache.hits.splice(lo..hi, fresh);
+    }
+
+    fn hits(&self) -> &[Hit] {
+        self.hits_cache.as_ref().map(|c| c.hits.as_slice()).unwrap_or(&[])
+    }
+
+    /// Index of the hit for a line (hits are sorted by (page, idx))
+    fn hit_index(&self, page: usize, idx: usize) -> Option<usize> {
+        self.hits().binary_search_by(|h| (h.page, h.idx).cmp(&(page, idx))).ok()
+    }
+
+    /// Range of hits on one page
+    fn page_hits(&self, page: usize) -> &[Hit] {
+        let h = self.hits();
+        let lo = h.partition_point(|x| x.page < page);
+        let hi = h.partition_point(|x| x.page <= page);
+        &h[lo..hi]
+    }
+
+    /// Line value: the matched part if "match only" is on and the line matches
+    fn value_of(&self, page: usize, idx: usize) -> String {
+        if self.filter_extract && !self.filter.trim().is_empty() {
+            if let Some(v) = self.hit_index(page, idx).and_then(|i| self.hits()[i].value.as_ref()) {
+                return v.clone();
+            }
+        }
+        self.pages.get(page).and_then(|p| p.lines.get(idx)).map(|l| l.text.clone()).unwrap_or_default()
+    }
+
+    fn selected_values(&self) -> Vec<String> {
+        self.selected.iter().map(|(p, i)| self.value_of(*p, *i)).collect()
+    }
+
+    /// Export/copy scope: selection if any, else the filtered lines
+    fn scope_lines(&self) -> Vec<(usize, TextLine)> {
+        let keys: Vec<(usize, usize)> = if self.selected.is_empty() {
+            self.hits().iter().map(|h| (h.page, h.idx)).collect()
+        } else {
+            self.selected.iter().copied().collect()
+        };
+        keys.into_iter()
+            .filter_map(|(p, i)| {
+                let mut l = self.pages.get(p)?.lines.get(i)?.clone();
+                l.text = self.value_of(p, i);
+                Some((p, l))
+            })
+            .collect()
+    }
+
+    fn full_text(&self) -> String {
+        let mut s = String::new();
+        for p in &self.pages {
+            for l in &p.lines {
+                s.push_str(&l.text);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    // ------------------------------------------------ Mappings
+
+    fn default_kind(&self) -> FillKind {
+        match &self.target {
+            Some(Target::Word { .. }) => FillKind::WordReplace,
+            _ => FillKind::ExcelCell,
+        }
+    }
+
+    fn pick_to_mapping(&self, pick: &Pick, offset: usize) -> Option<(FillKind, String)> {
+        let down = self.prefs.fill_down;
+        match (pick, &self.target) {
+            (Pick::Excel { sheet, col, row }, Some(Target::Excel { doc, .. })) => {
+                let (c, r) = if down { (*col, *row + offset as u32) } else { (*col + offset as u32, *row) };
+                let name = doc.sheets.get(*sheet).cloned().unwrap_or_default();
+                Some((FillKind::ExcelCell, format!("{}!{}{}", sheet_ref(&name), col_letter(c), r)))
+            }
+            (Pick::Placeholder(i), Some(Target::Word { doc, .. })) => {
+                doc.placeholders.get(i + offset).map(|p| (FillKind::WordReplace, p.clone()))
+            }
+            (Pick::Table { t, r, c }, _) => {
+                let (r, c) = if down { (r + offset, *c) } else { (*r, c + offset) };
+                Some((FillKind::WordTable, format!("{t},{r},{c}")))
+            }
+            (Pick::Append, _) => Some((FillKind::WordAppend, String::new())),
+            _ => None,
+        }
+    }
+
+    fn apply_pick(&mut self, pick: Pick, now: f64) {
+        if let Some(i) = self.active {
+            if let Some((kind, target)) = self.pick_to_mapping(&pick, 0) {
+                if let Some(m) = self.mappings.get_mut(i) {
+                    m.kind = kind;
+                    m.target = target;
+                }
+                // Jump to the next mapping without a target
+                self.active = (i + 1..self.mappings.len())
+                    .find(|&k| self.mappings[k].target.is_empty() && self.mappings[k].kind != FillKind::WordAppend);
+            }
+            return;
+        }
+        let values = self.selected_values();
+        if values.is_empty() {
+            if let Some((kind, target)) = self.pick_to_mapping(&pick, 0) {
+                self.mappings.push(Mapping { enabled: true, kind, target, value: String::new(), rule: String::new() });
+                self.toast(tr("已添加映射"), false, now);
+            }
+            return;
+        }
+        let n = values.len();
+        let mut added = 0;
+        for (k, v) in values.into_iter().enumerate() {
+            if let Some((kind, target)) = self.pick_to_mapping(&pick, k) {
+                self.mappings.push(Mapping { enabled: true, kind, target, value: v, rule: String::new() });
+                added += 1;
+            }
+        }
+        if added < n {
+            self.toast(trf("可用位置不足，已添加 {}/{} 条", &[&added, &n]), true, now);
+        } else {
+            self.toast(trf("已添加 {} 条映射", &[&added]), false, now);
+        }
+    }
+
+    fn add_selection_as_mappings(&mut self) {
+        let kind = self.default_kind();
+        let values = self.selected_values();
+        let first_new = self.mappings.len();
+        for v in values {
+            self.mappings.push(Mapping { enabled: true, kind, target: String::new(), value: v, rule: String::new() });
+        }
+        if self.mappings.len() > first_new {
+            self.active = Some(first_new);
+            if self.target.is_some() {
+                self.tab = CenterTab::Target;
+            }
+        }
+    }
+
+    fn apply_rules(&mut self) -> usize {
+        let text = self.full_text();
+        let mut n = 0;
+        for m in &mut self.mappings {
+            let rule = m.rule.trim();
+            if rule.is_empty() {
+                continue;
+            }
+            if let Ok(re) = Regex::new(rule) {
+                if let Some(caps) = re.captures(&text) {
+                    let v = caps.get(1).unwrap_or_else(|| caps.get(0).unwrap()).as_str().trim().to_string();
+                    m.value = v;
+                    n += 1;
+                } else {
+                    m.value.clear();
+                }
+            }
+        }
+        n
+    }
+
+    fn old_value(&self, m: &Mapping) -> Option<String> {
+        match &self.target {
+            Some(Target::Excel { doc, sheet, .. }) => {
+                if m.kind != FillKind::ExcelCell {
+                    return None;
+                }
+                let (s, c, r) = doc.resolve(&m.target, *sheet)?;
+                let v = doc.value(s, c, r);
+                Some(if v.is_empty() { tr("（空）").into() } else { v })
+            }
+            Some(Target::Word { doc, .. }) => doc.describe_old(m),
+            None => None,
+        }
+    }
+
+    fn save_template(&mut self, now: f64) {
+        let Some(p) = self.dialog().add_filter(tr("PDF Text Export 模板"), &["json"]).set_file_name(tr("填充模板.json")).save_file() else {
+            return;
+        };
+        let t = Template {
+            name: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            mappings: self.mappings.clone(),
+        };
+        match serde_json::to_string_pretty(&t).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+            Ok(_) => self.toast(trf("模板已保存：{}", &[&(file_name(&p))]), false, now),
+            Err(e) => self.toast(trf("保存模板失败：{}", &[&e]), true, now),
+        }
+    }
+
+    fn load_template(&mut self, p: &Path) -> Result<(), String> {
+        let s = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
+        let t: Template = serde_json::from_str(&s).map_err(|e| trf("模板格式错误：{}", &[&e]))?;
+        self.mappings = t.mappings;
+        self.active = None;
+        if !self.pages.is_empty() {
+            self.apply_rules();
+        }
+        Ok(())
+    }
+
+    fn do_fill(&mut self, now: f64) {
+        let Some(t) = &self.target else {
+            self.toast(tr("请先打开要填入的 Word / Excel 文件"), true, now);
+            return;
+        };
+        let src = t.path().to_path_buf();
+        let ext = ext_of(&src);
+        let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let mut d = rfd::FileDialog::new().set_file_name(trf("{}_已填充.{}", &[&stem, &ext])).add_filter(ext.to_uppercase(), &[ext.as_str()]);
+        if let Some(dir) = src.parent() {
+            d = d.set_directory(dir);
+        }
+        let Some(out) = d.save_file() else { return };
+        let result = match t {
+            Target::Word { .. } => docx::fill(&src, &out, &self.mappings),
+            Target::Excel { sheet, .. } => xlsx::fill(&src, &out, &self.mappings, *sheet, self.prefs.numeric),
+        };
+        match result {
+            Ok(lines) => {
+                let ok = lines.iter().filter(|l| l.starts_with('✔')).count();
+                self.report = Some(Report { title: trf("写入完成：成功 {} / {} 条", &[&ok, &lines.len()]), lines, out: Some(out.clone()) });
+                if out == src {
+                    self.reload_target();
+                }
+            }
+            Err(e) => self.report = Some(Report { title: tr("写入失败").into(), lines: vec![e], out: None }),
+        }
+    }
+
+    fn export(&mut self, kind: &str, now: f64) {
+        let lines = self.scope_lines();
+        if lines.is_empty() {
+            self.toast(tr("没有可导出的内容"), true, now);
+            return;
+        }
+        let stem = self.pdf_path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or(tr("导出").into());
+        let Some(path) = self.dialog().add_filter(kind.to_uppercase(), &[kind]).set_file_name(trf("{}_提取.{}", &[&stem, &kind])).save_file() else {
+            return;
+        };
+        let refs: Vec<(usize, &TextLine)> = lines.iter().map(|(p, l)| (*p, l)).collect();
+        let r = match kind {
+            "txt" => std::fs::write(&path, lines.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>().join("\r\n")).map_err(|e| e.to_string()),
+            "docx" => docx::export_new(&path, &refs),
+            _ => xlsx::export_new(&path, &refs),
+        };
+        match r {
+            Ok(_) => self.report = Some(Report { title: trf("已导出 {} 行", &[&lines.len()]), lines: vec![path.display().to_string()], out: Some(path) }),
+            Err(e) => self.toast(trf("导出失败：{}", &[&e]), true, now),
+        }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let now = Self::now(ctx);
+        let lines = self.scope_lines();
+        if lines.is_empty() {
+            self.toast(tr("没有可复制的内容"), true, now);
+            return;
+        }
+        let text = lines.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        ctx.copy_text(text);
+        self.toast(trf("已复制 {} 行到剪贴板", &[&lines.len()]), false, now);
+    }
+
+    fn reprocess(&mut self, pages: Vec<usize>, force_ocr: bool) {
+        if self.pdf_path.is_none() {
+            return;
+        }
+        let _ = self.worker.tx.send(Cmd::SetOcr(self.prefs.ocr.clone()));
+        for p in &pages {
+            if let Some(ps) = self.pages.get_mut(*p) {
+                ps.done = false;
+            }
+        }
+        let _ = self.worker.tx.send(Cmd::Reprocess { pages, force_ocr });
+        self.processing = true;
+    }
+
+    // ================================================================ UI
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let now = Self::now(ui.ctx());
+        // Immersive title bar: the whole bar is the native caption (see chrome.rs), except the
+        // controls in `holes`. Windows handles drag, snap and double-click maximize itself.
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let bar = ui.max_rect().with_min_x(ui.ctx().content_rect().left());
+        if !crate::chrome::active() {
+            // Fallback without the native subclass: whole bar is an egui drag area, registered
+            // first so later widgets take priority
+            let drag = ui.interact(bar, ui.scope_id().with("title_drag"), Sense::click_and_drag());
+            if drag.double_clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+        let mut holes: Vec<Rect> = Vec::with_capacity(2);
+        let before = self.prefs.ocr.clone();
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // Logo
+            let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            ui.painter().rect_filled(logo, CornerRadius::same(7), p.accent);
+            icons::paint(ui.painter(), logo.shrink(5.0), Icon::File, Color32::WHITE);
+            ui.add_space(2.0);
+            ui.label(RichText::new("PDF Text Export").strong().size(14.5).color(ui.visuals().strong_text_color()));
+            ui.add_space(14.0);
+            let target_label = tr("目标文档");
+            let tabs_left = ui.cursor().left();
+            segmented(
+                ui,
+                "center_tab",
+                &mut self.tab,
+                &[(CenterTab::Pdf, Some(Icon::File), "PDF"), (CenterTab::Target, Some(Icon::Table), target_label)],
+                false,
+                dark,
+            );
+            holes.push(Rect::from_x_y_ranges(tabs_left..=ui.cursor().left(), bar.y_range()));
+            if self.processing {
+                ui.add_space(10.0);
+                let done = self.pages.iter().filter(|p| p.done).count();
+                let total = self.pages.len().max(1);
+                ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(90.0).desired_height(4.0).fill(p.accent).corner_radius(2));
+                ui.label(RichText::new(format!("{done}/{total}")).small().color(p.muted));
+            }
+
+            let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if icons::window_button(ui, WinCtl::Close, tr("关闭")).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                let (kind, tip) = if maximized { (WinCtl::Restore, tr("向下还原")) } else { (WinCtl::Maximize, tr("最大化")) };
+                if icons::window_button(ui, kind, tip).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                if icons::window_button(ui, WinCtl::Minimize, tr("最小化")).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let settings = icons::button(ui, Icon::Settings, tr("设置"));
+                egui::Popup::menu(&settings).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    ui.set_width(300.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    let field = |ui: &mut egui::Ui, text: &str| {
+                        ui.label(RichText::new(text).small().color(p.muted));
+                    };
+                    field(ui, tr("界面语言"));
+                    let before_lang = self.prefs.lang;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.prefs.lang, None, tr("跟随系统"));
+                        for l in Lang::ALL {
+                            ui.selectable_value(&mut self.prefs.lang, Some(l), l.native_name());
+                        }
+                    });
+                    if self.prefs.lang != before_lang {
+                        i18n::set(self.prefs.lang.unwrap_or_else(i18n::system_lang));
+                        ui.ctx().request_repaint();
+                    }
+                    ui.separator();
+                    field(ui, "OCR");
+                    segmented(
+                        ui,
+                        "ocr_mode",
+                        &mut self.prefs.ocr.mode,
+                        &[(OcrMode::Auto, None, tr("自动")), (OcrMode::Always, None, tr("总是")), (OcrMode::Never, None, tr("不使用"))],
+                        false,
+                        dark,
+                    );
+                    field(ui, tr("OCR 语言"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.prefs.ocr.lang, "auto".to_string(), tr("自动"));
+                        for (tag, name) in self.ocr_langs.clone() {
+                            ui.selectable_value(&mut self.prefs.ocr.lang, tag.clone(), name).on_hover_text(tag);
+                        }
+                        // Saved language no longer installed: still show it as selected
+                        let cur = self.prefs.ocr.lang.clone();
+                        if cur != "auto" && !self.ocr_langs.iter().any(|(t, _)| *t == cur) {
+                            ui.selectable_value(&mut self.prefs.ocr.lang, cur.clone(), RichText::new(trf("{}（未安装）", &[&cur])).color(p.err));
+                        }
+                    });
+                    if self.ocr_langs.is_empty() {
+                        ui.label(RichText::new(tr("系统未安装 OCR 语言包")).small().color(p.err));
+                    }
+                    field(ui, tr("OCR 清晰度（DPI）"));
+                    ui.add(egui::Slider::new(&mut self.prefs.ocr.dpi, 150..=400).step_by(50.0));
+                    ui.separator();
+                    ui.checkbox(&mut self.prefs.show_boxes, tr("预览中显示文字框"));
+                    ui.checkbox(&mut self.prefs.numeric, tr("Excel：数字按数值写入"));
+                    ui.separator();
+                    field(ui, tr("关于"));
+                    ui.label(format!("PDF Text Export v{}", crate::update::CURRENT));
+                    ui.horizontal(|ui| {
+                        let checking = matches!(self.updater.state, crate::update::State::Checking);
+                        let label = if checking { tr("正在检查…") } else { tr("检查更新") };
+                        if ui.add_enabled(!checking, egui::Button::new(label)).clicked() {
+                            self.updater.check(ui.ctx(), true);
+                        }
+                        if ui.button(tr("开源许可")).clicked()
+                            && let Err(e) = show_licenses()
+                        {
+                            self.toast(e, true, now);
+                        }
+                    });
+                    ui.checkbox(&mut self.prefs.auto_update, tr("启动时自动检查更新"));
+                });
+                let (icon, tip) = if dark { (Icon::Sun, tr("切换到浅色")) } else { (Icon::Moon, tr("切换到深色")) };
+                if icons::button(ui, icon, tip).clicked() {
+                    self.prefs.dark = !self.prefs.dark;
+                    theme::apply(ui.ctx(), self.prefs.dark);
+                }
+                // Shown only while an update is pending; opens the update dialog
+                let pill = match &self.updater.state {
+                    crate::update::State::Available(r) => Some(trf("新版本 v{}", &[&r.version])),
+                    crate::update::State::Downloading(_) => Some(tr("正在下载更新…").to_string()),
+                    crate::update::State::Ready { .. } => Some(tr("重启以完成更新").to_string()),
+                    _ => None,
+                };
+                if let Some(text) = pill {
+                    ui.add_space(4.0);
+                    if button(ui, Some(Icon::Download), &text, Btn::Secondary, dark).clicked() {
+                        self.updater.dialog = true;
+                    }
+                }
+                ui.add_space(6.0);
+                vdivider(ui, dark);
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if button(ui, Some(Icon::Table), "Word / Excel", Btn::Secondary, dark).on_hover_text(tr("打开 Word / Excel")).clicked() {
+                    if let Some(f) = self.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
+                        if let Err(e) = self.open_target(f) {
+                            self.toast(e, true, now);
+                        }
+                    }
+                }
+                if button(ui, Some(Icon::Folder), tr("打开 PDF"), Btn::Primary, dark).on_hover_text("Ctrl+O").clicked() {
+                    if let Some(f) = self.dialog().add_filter("PDF", &["pdf"]).pick_file() {
+                        self.open_pdf(f, None);
+                    }
+                }
+                // Only the buttons block dragging; the (possibly wide) file name stays draggable
+                let controls = ui.min_rect();
+                if let Some(path) = &self.pdf_path {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(file_name(path)).color(p.muted)).truncate().selectable(false));
+                }
+                controls
+            });
+            holes.push(right.inner);
+        });
+        self.caption = (bar, holes);
+        if self.prefs.ocr != before && !self.pages.is_empty() {
+            let only_dpi = self.prefs.ocr.mode == before.mode && self.prefs.ocr.lang == before.lang;
+            if only_dpi {
+                let _ = self.worker.tx.send(Cmd::SetOcr(self.prefs.ocr.clone()));
+            } else {
+                self.reprocess((0..self.pages.len()).collect(), false);
+            }
+        }
+    }
+
+    fn pages_panel(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let filtering = !self.filter.trim().is_empty();
+        let mut goto = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 42.0, self.pages.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for i in range {
+                let ps = &self.pages[i];
+                let selected = i == self.current;
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+                let bg = if selected {
+                    p.accent_soft
+                } else if resp.hovered() {
+                    p.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                let title_color = if selected { p.accent } else { ui.visuals().strong_text_color() };
+                ui.painter().text(rect.left_center() + egui::vec2(10.0, -7.5), Align2::LEFT_CENTER, trf("第 {} 页", &[&(i + 1)]), FontId::proportional(13.0), title_color);
+                let sub = if !ps.done {
+                    "…".to_string()
+                } else if ps.ocr_lang.is_some() {
+                    trf("OCR · {} 行", &[&ps.lines.len()])
+                } else if ps.lines.is_empty() {
+                    tr("无文字").to_string()
+                } else {
+                    trf("{} 行", &[&ps.lines.len()])
+                };
+                ui.painter().text(rect.left_center() + egui::vec2(10.0, 8.5), Align2::LEFT_CENTER, sub, FontId::proportional(11.0), p.muted);
+                let n = if filtering { self.page_hits(i).len() } else { 0 };
+                if n > 0 {
+                    let g = ui.painter().layout_no_wrap(n.to_string(), FontId::proportional(10.5), Color32::WHITE);
+                    let w = (g.size().x + 10.0).max(18.0);
+                    let pill = Rect::from_center_size(rect.right_center() - egui::vec2(8.0 + w / 2.0, 0.0), egui::vec2(w, 16.0));
+                    ui.painter().rect_filled(pill, CornerRadius::same(8), p.accent);
+                    ui.painter().galley(pill.center() - g.size() / 2.0, g, Color32::WHITE);
+                }
+                if resp.clicked() {
+                    goto = Some(i);
+                }
+            }
+        });
+        if let Some(i) = goto {
+            self.current = i;
+            self.tab = CenterTab::Pdf;
+        }
+    }
+
+    fn text_panel(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let ctx = ui.ctx().clone();
+        let now = Self::now(&ctx);
+        // Search field with inline toggles
+        egui::Frame::new()
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(Stroke::new(1.0, if self.filter_error.is_some() { p.err } else { p.border }))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin { left: 10, right: 4, top: 3, bottom: 3 })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    icons::show(ui, Icon::Search, 14.0, p.muted);
+                    let tools_w = 3.0 * 30.0 + if self.filter.is_empty() { 0.0 } else { 26.0 };
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("搜索")).frame(egui::Frame::NONE).desired_width((ui.available_width() - tools_w).max(40.0)));
+                    if let Some(e) = &self.filter_error {
+                        r.on_hover_text(e);
+                    }
+                    if !self.filter.is_empty() && icons::small_button(ui, Icon::Close, tr("清空")).clicked() {
+                        self.filter.clear();
+                    }
+                    chip_toggle(ui, &mut self.filter_regex, ".*", tr("正则"), dark);
+                    chip_toggle(ui, &mut self.filter_case, "Aa", tr("区分大小写"), dark);
+                    chip_toggle(ui, &mut self.filter_extract, "$1", tr("仅取匹配"), dark);
+                });
+            });
+        ui.add_space(2.0);
+        let hits_len = self.hits().len();
+        ui.horizontal(|ui| {
+            segmented(ui, "scope", &mut self.filter_all, &[(false, None, tr("本页")), (true, None, tr("全部页"))], false, dark);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icons::button(ui, Icon::Check, &format!("{}  Ctrl+A", tr("全选"))).clicked() {
+                    let keys: Vec<_> = self.hits().iter().map(|h| (h.page, h.idx)).collect();
+                    self.selected.extend(keys);
+                }
+                if !self.selected.is_empty() {
+                    if icons::button(ui, Icon::Close, tr("取消选择")).clicked() {
+                        self.selected.clear();
+                    }
+                    badge(ui, &self.selected.len().to_string(), p.accent);
+                } else if !self.pages.is_empty() {
+                    let total: usize = if self.filter_all { self.pages.iter().map(|p| p.lines.len()).sum() } else { self.pages.get(self.current).map(|p| p.lines.len()).unwrap_or(0) };
+                    let t = if self.filter.trim().is_empty() { total.to_string() } else { format!("{hits_len} / {total}") };
+                    ui.label(RichText::new(t).small().color(p.muted));
+                }
+            });
+        });
+        ui.add_space(2.0);
+
+        // Bottom actions (laid out first; list takes the rest)
+        egui::Panel::bottom("text_actions").show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 })).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.selected.is_empty() { tr("复制全部") } else { tr("复制选中") };
+                if button(ui, Some(Icon::Copy), label, Btn::Primary, dark).on_hover_text("Ctrl+C").clicked() {
+                    self.copy_selection(&ctx);
+                }
+                ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
+                    if button(ui, Some(Icon::Plus), tr("加入映射"), Btn::Secondary, dark).clicked() {
+                        self.add_selection_as_mappings();
+                    }
+                });
+                let export = button(ui, Some(Icon::Download), tr("导出"), Btn::Secondary, dark);
+                egui::Popup::menu(&export).show(|ui| {
+                    ui.set_min_width(180.0);
+                    if ui.button(tr("文本文件 (.txt)")).clicked() {
+                        ui.close();
+                        self.export("txt", now);
+                    }
+                    if ui.button(tr("新 Word 文档 (.docx)")).clicked() {
+                        ui.close();
+                        self.export("docx", now);
+                    }
+                    if ui.button(tr("新 Excel 表格 (.xlsx)")).clicked() {
+                        ui.close();
+                        self.export("xlsx", now);
+                    }
+                });
+            });
+        });
+
+        // List
+        let row_h = 30.0;
+        let n = self.hits().len();
+        let mut clicked: Option<(usize, bool, bool)> = None;
+        let mut double: Option<usize> = None;
+        let scroll_to = if self.scroll_to_hit { self.flash.and_then(|(pg, li, _)| self.hit_index(pg, li)) } else { None };
+        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(i) = scroll_to {
+            sa = sa.vertical_scroll_offset((i as f32 * (row_h + ui.spacing().item_spacing.y) - 120.0).max(0.0));
+            self.scroll_to_hit = false;
+        }
+        if self.pages.is_empty() {
+            return;
+        }
+        sa.show_rows(ui, row_h, n, |ui, range| {
+            let width = ui.available_width();
+            for i in range {
+                let h = &self.hits()[i];
+                let key = (h.page, h.idx);
+                let line = &self.pages[h.page].lines[h.idx];
+                let is_sel = self.selected.contains(&key);
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::click());
+                let hovered = resp.hovered();
+                let bg = if is_sel { p.accent_soft } else if hovered { p.hover } else { Color32::TRANSPARENT };
+                ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                // Checkbox
+                let cb = Rect::from_center_size(rect.left_center() + egui::vec2(14.0, 0.0), egui::vec2(15.0, 15.0));
+                if is_sel {
+                    ui.painter().rect_filled(cb, CornerRadius::same(4), p.accent);
+                    icons::paint(ui.painter(), cb.shrink(1.0), Icon::Check, Color32::WHITE);
+                } else {
+                    ui.painter().rect_stroke(cb, CornerRadius::same(4), Stroke::new(1.0, p.muted.gamma_multiply(if hovered { 0.9 } else { 0.5 })), StrokeKind::Inside);
+                }
+                // Page / source
+                let mut x = rect.left() + 30.0;
+                let tag = if line.source == TextSource::Ocr { format!("P{} OCR", h.page + 1) } else { format!("P{}", h.page + 1) };
+                let g = ui.painter().layout_no_wrap(tag, FontId::proportional(10.5), p.muted);
+                ui.painter().galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g.clone(), p.muted);
+                x += g.size().x + 8.0;
+                // Text (with match highlight)
+                let text_color = ui.visuals().text_color();
+                let mut job = LayoutJob::default();
+                let font = FontId::proportional(13.5);
+                let mut pos = 0;
+                for &(s, e) in &h.spans {
+                    if s > pos {
+                        job.append(&line.text[pos..s], 0.0, egui::TextFormat::simple(font.clone(), text_color));
+                    }
+                    let mut f = egui::TextFormat::simple(font.clone(), text_color);
+                    f.background = p.hit;
+                    job.append(&line.text[s..e], 0.0, f);
+                    pos = e;
+                }
+                if pos < line.text.len() {
+                    job.append(&line.text[pos..], 0.0, egui::TextFormat::simple(font.clone(), text_color));
+                }
+                job.wrap.max_width = (rect.right() - x - 8.0).max(10.0);
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('…');
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, text_color);
+                if let Some((fp, fl, t)) = self.flash {
+                    if fp == h.page && fl == h.idx && now - t < 1.2 {
+                        ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    }
+                }
+                // Build the tooltip only for the hovered row, not for every visible row each frame
+                let resp = if hovered {
+                    resp.on_hover_text(match &h.value {
+                        Some(v) if self.filter_extract => format!("{}\n→ {}", line.text, v),
+                        _ => line.text.clone(),
+                    })
+                } else {
+                    resp
+                };
+                if resp.double_clicked() {
+                    double = Some(i);
+                } else if resp.clicked() {
+                    let m = ui.input(|i| i.modifiers);
+                    clicked = Some((i, m.shift, m.command));
+                }
+            }
+        });
+        if let Some((i, shift, _cmd)) = clicked {
+            if shift {
+                if let Some(a) = self.anchor {
+                    let (lo, hi) = (a.min(i), a.max(i));
+                    let keys: Vec<_> = self.hits()[lo..=hi.min(n - 1)].iter().map(|h| (h.page, h.idx)).collect();
+                    self.selected.extend(keys);
+                }
+            } else {
+                let h = &self.hits()[i];
+                let key = (h.page, h.idx);
+                if !self.selected.remove(&key) {
+                    self.selected.insert(key);
+                }
+                self.anchor = Some(i);
+            }
+        }
+        if let Some(i) = double {
+            let (hp, hi) = { let h = &self.hits()[i]; (h.page, h.idx) };
+            self.current = hp;
+            self.flash = Some((hp, hi, now));
+            self.tab = CenterTab::Pdf;
+        }
+    }
+
+    fn mapping_panel(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let now = Self::now(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(tr("填充映射")).strong().color(ui.visuals().strong_text_color()));
+            ui.add_space(8.0);
+            vdivider(ui, dark);
+            if icons::button(ui, Icon::Plus, tr("新增空行")).clicked() {
+                let kind = self.default_kind();
+                self.mappings.push(Mapping { enabled: true, kind, target: String::new(), value: String::new(), rule: String::new() });
+            }
+            if icons::button(ui, Icon::Wand, tr("按规则提取")).clicked() {
+                let n = self.apply_rules();
+                self.toast(trf("规则提取完成：{} 项", &[&n]), false, now);
+            }
+            let tpl = icons::button(ui, Icon::Bookmark, tr("模板"));
+            egui::Popup::menu(&tpl).show(|ui| {
+                ui.set_min_width(160.0);
+                if ui.button(tr("保存为模板…")).clicked() {
+                    ui.close();
+                    self.save_template(now);
+                }
+                if ui.button(tr("载入模板…")).clicked() {
+                    ui.close();
+                    if let Some(f) = self.dialog().add_filter(tr("PDF Text Export 模板"), &["json"]).pick_file() {
+                        match self.load_template(&f) {
+                            Ok(_) => self.toast(tr("模板已载入"), false, now),
+                            Err(e) => self.toast(e, true, now),
+                        }
+                    }
+                }
+            });
+            ui.add_enabled_ui(!self.mappings.is_empty(), |ui| {
+                if icons::button(ui, Icon::Trash, tr("清空")).clicked() {
+                    self.mappings.clear();
+                    self.active = None;
+                }
+            });
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
+                if button(ui, None, tr("加入选中文字"), Btn::Secondary, dark).clicked() {
+                    self.add_selection_as_mappings();
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let enabled = self.target.is_some() && self.mappings.iter().any(|m| m.enabled);
+                ui.add_enabled_ui(enabled, |ui| {
+                    if button(ui, Some(Icon::Download), tr("写入并另存为…"), Btn::Primary, dark).clicked() {
+                        self.do_fill(now);
+                    }
+                });
+                segmented(
+                    ui,
+                    "fill_dir",
+                    &mut self.prefs.fill_down,
+                    &[(true, Some(Icon::ArrowDown), tr("向下")), (false, Some(Icon::ArrowRight), tr("向右"))],
+                    true,
+                    dark,
+                );
+                // Target file name takes only the leftover width, so it can never push out the actions
+                if let Some(t) = &self.target {
+                    let max_w = ui.available_width() - 8.0;
+                    if max_w >= 48.0 {
+                        ui.add_space(4.0);
+                        let text = format!("{} · {}", if t.is_excel() { "Excel" } else { "Word" }, file_name(t.path()));
+                        badge_max(ui, &text, p.muted, max_w).on_hover_text(t.path().display().to_string());
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        if self.mappings.is_empty() {
+            return;
+        }
+
+        let excel = self.target.as_ref().map(|t| t.is_excel());
+        let mut remove = None;
+        let mut take_value = None;
+        let olds: Vec<Option<String>> = self.mappings.iter().map(|m| self.old_value(m)).collect();
+        // The joined selection is only built when a tooltip or click needs it (not every frame)
+        let has_sel = !self.selected.is_empty();
+        let mut tip_resp: Option<egui::Response> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Grid::new("mapgrid").num_columns(8).striped(false).spacing([8.0, 4.0]).min_row_height(30.0).show(ui, |ui| {
+                for h in ["", tr("启用"), tr("类型"), tr("目标位置"), tr("原值"), tr("写入值"), tr("提取规则"), ""] {
+                    ui.label(RichText::new(h).small().color(p.muted));
+                }
+                ui.end_row();
+                for (i, m) in self.mappings.iter_mut().enumerate() {
+                    let is_active = self.active == Some(i);
+                    let (dr, dresp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+                    let c = dr.center();
+                    if is_active {
+                        ui.painter().circle_stroke(c, 6.0, Stroke::new(1.5, p.accent));
+                        ui.painter().circle_filled(c, 3.0, p.accent);
+                    } else {
+                        let col = if dresp.hovered() { ui.visuals().text_color() } else { p.muted.gamma_multiply(0.7) };
+                        ui.painter().circle_stroke(c, 6.0, Stroke::new(1.2, col));
+                    }
+                    if dresp.on_hover_text(format!("#{}", i + 1)).clicked() {
+                        self.active = if is_active { None } else { Some(i) };
+                    }
+                    ui.checkbox(&mut m.enabled, "");
+                    let kinds: &[FillKind] = match excel {
+                        Some(true) => &[FillKind::ExcelCell],
+                        Some(false) => &[FillKind::WordReplace, FillKind::WordTable, FillKind::WordAppend],
+                        None => &[FillKind::ExcelCell, FillKind::WordReplace, FillKind::WordTable, FillKind::WordAppend],
+                    };
+                    egui::ComboBox::from_id_salt(("kind", i)).width(96.0).selected_text(m.kind.label()).show_ui(ui, |ui| {
+                        for k in kinds {
+                            ui.selectable_value(&mut m.kind, *k, k.label());
+                        }
+                    });
+                    let te = egui::TextEdit::singleline(&mut m.target).hint_text(m.kind.hint()).desired_width(150.0);
+                    let r = ui.add_enabled(m.kind != FillKind::WordAppend, te);
+                    if r.gained_focus() {
+                        self.active = Some(i);
+                    }
+                    let old = &olds[i];
+                    match old {
+                        Some(o) => {
+                            ui.add(egui::Label::new(RichText::new(o).color(p.muted)).truncate()).on_hover_text(o);
+                        }
+                        None if m.target.is_empty() && m.kind != FillKind::WordAppend => {
+                            ui.label(RichText::new(tr("待指定")).color(p.warn).small());
+                        }
+                        None if excel.is_none() => {
+                            ui.label("");
+                        }
+                        None => {
+                            ui.label(RichText::new(tr("位置无效")).color(p.err).small());
+                        }
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut m.value).desired_width(260.0));
+                    ui.add(egui::TextEdit::singleline(&mut m.rule).desired_width(200.0).hint_text("regex").font(egui::TextStyle::Monospace));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.add_enabled_ui(has_sel, |ui| {
+                            let r = icons::small_button(ui, Icon::ArrowDown, tr("取值"));
+                            if r.clicked() {
+                                take_value = Some(i);
+                            }
+                            if has_sel && r.hovered() {
+                                tip_resp = Some(r);
+                            }
+                        });
+                        if icons::small_button(ui, Icon::Trash, tr("删除")).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(r) = tip_resp {
+            const MAX_TIP: usize = 20;
+            let mut tip: Vec<String> = self.selected.iter().take(MAX_TIP).map(|&(pg, li)| self.value_of(pg, li)).collect();
+            if self.selected.len() > MAX_TIP {
+                tip.push(format!("… (+{})", self.selected.len() - MAX_TIP));
+            }
+            r.on_hover_text(tip.join("\n"));
+        }
+        if let Some(i) = take_value {
+            self.mappings[i].value = self.selected_values().join("\n");
+        }
+        if let Some(i) = remove {
+            self.mappings.remove(i);
+            self.active = match self.active {
+                Some(a) if a == i => None,
+                Some(a) if a > i => Some(a - 1),
+                a => a,
+            };
+        }
+    }
+
+    fn pdf_view(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let ctx = ui.ctx().clone();
+        let now = Self::now(&ctx);
+        if self.pages.is_empty() {
+            self.empty_state(ui, Icon::File, tr("打开 PDF"), |app| {
+                if let Some(f) = app.dialog().add_filter("PDF", &["pdf"]).pick_file() {
+                    app.open_pdf(f, None);
+                }
+            });
+            return;
+        }
+        let n = self.pages.len();
+        self.current = self.current.min(n - 1);
+        // Floating toolbar card
+        card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::symmetric(6, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_enabled_ui(self.current > 0, |ui| {
+                    if icons::button(ui, Icon::ChevronLeft, tr("上一页")).clicked() {
+                        self.current -= 1;
+                    }
+                });
+                let mut page_no = self.current + 1;
+                ui.add(egui::DragValue::new(&mut page_no).range(1..=n).speed(0.1));
+                self.current = page_no - 1;
+                ui.label(RichText::new(format!(" / {n} ")).color(p.muted));
+                ui.add_enabled_ui(self.current + 1 < n, |ui| {
+                    if icons::button(ui, Icon::ChevronRight, tr("下一页")).clicked() {
+                        self.current += 1;
+                    }
+                });
+                vdivider(ui, dark);
+                if icons::button(ui, Icon::Minus, tr("缩小")).clicked() {
+                    self.zoom = (self.zoom / 1.2).max(0.3);
+                }
+                if ui.add(egui::Button::new(format!("{:.0}%", self.zoom * 100.0)).frame(false).min_size(egui::vec2(52.0, 0.0))).on_hover_text(tr("恢复适应宽度")).clicked() {
+                    self.zoom = 1.0;
+                }
+                if icons::button(ui, Icon::Plus, tr("放大")).clicked() {
+                    self.zoom = (self.zoom * 1.2).min(5.0);
+                }
+                vdivider(ui, dark);
+                icons::toggle(ui, Icon::TextBox, &mut self.prefs.show_boxes, tr("文字框"));
+                ui.add_space(6.0);
+                let ps = &self.pages[self.current];
+                if ps.done {
+                    match &ps.ocr_lang {
+                        Some(l) => badge(ui, &format!("OCR · {l}"), p.muted),
+                        None if ps.lines.is_empty() => badge(ui, tr("无文字"), p.muted),
+                        None => badge(ui, tr("原生文字"), p.muted),
+                    };
+                } else {
+                    spinner(ui, p.muted);
+                }
+                if let Some(note) = &ps.note {
+                    ui.add_space(4.0);
+                    icons::show(ui, Icon::Alert, 16.0, p.warn).on_hover_text(note);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icons::button(ui, Icon::Scan, tr("本页强制 OCR")).clicked() {
+                        self.reprocess(vec![self.current], true);
+                    }
+                    if icons::button(ui, Icon::Refresh, tr("重新提取")).clicked() {
+                        self.reprocess(vec![self.current], false);
+                    }
+                });
+            });
+        });
+        ui.add_space(4.0);
+
+        // Render size
+        let avail = ui.available_size();
+        let (pw, ph) = self.pages[self.current].size;
+        let aspect = if pw > 0.0 { ph / pw } else { 1.414 };
+        let fit_w = (avail.x - 24.0).min((avail.y - 16.0) / aspect * 1.0_f32.max(avail.x / avail.y / 1.6)).max(200.0);
+        let fit_w = fit_w.min(avail.x - 24.0);
+        let disp_w = fit_w * self.zoom;
+        let disp = egui::vec2(disp_w, disp_w * aspect);
+        let ppp = ctx.pixels_per_point();
+        let want = (((disp_w * ppp) / 200.0).ceil() * 200.0).clamp(400.0, 4000.0) as u32;
+        let cur = self.current;
+        // The worker drops queued renders for pages away from the view; forget them here too
+        self.pending_render.retain(|p, _| p.abs_diff(cur) <= 1);
+        self.textures.retain(|p, _| p.abs_diff(cur) <= 1);
+        let have = self.textures.get(&cur).map(|(w, _)| *w);
+        // Re-render when too blurry, or when far larger than needed (frees VRAM after zooming out)
+        let stale = have.is_none_or(|w| w < want || w > want * 2);
+        if stale && self.pending_render.get(&cur) != Some(&want) {
+            let _ = self.worker.tx.send(Cmd::Render { page: cur, width: want, prefetch: false });
+            self.pending_render.insert(cur, want);
+        }
+        // Prefetch adjacent pages
+        for adj in [cur + 1, cur.wrapping_sub(1)] {
+            if adj < n && !self.textures.contains_key(&adj) && !self.pending_render.contains_key(&adj) {
+                let _ = self.worker.tx.send(Cmd::Render { page: adj, width: want, prefetch: true });
+                self.pending_render.insert(adj, want);
+            }
+        }
+
+        // Zoom gesture
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+
+        let hit_set: HashSet<usize> = if self.filter.trim().is_empty() {
+            HashSet::new()
+        } else {
+            self.page_hits(cur).iter().map(|h| h.idx).collect()
+        };
+
+        let mut toggle: Option<usize> = None;
+        let mut box_select: Option<(Rect, bool)> = None;
+        let scroll = egui::ScrollArea::both().auto_shrink([false, false]).scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL).id_salt("pdfscroll");
+        let flash_target = self.flash.filter(|(pg, _, t)| *pg == cur && now - *t < 1.5);
+        scroll.show(ui, |ui| {
+            let total_w = ui.available_width().max(disp.x + 24.0);
+            let (outer, _) = ui.allocate_exact_size(egui::vec2(total_w, disp.y + 24.0), Sense::hover());
+            let img_rect = Rect::from_min_size(egui::pos2(outer.center().x - disp.x / 2.0, outer.top() + 8.0), disp);
+            let resp = ui.interact(img_rect, ui.scope_id().with("pdfimg"), Sense::click_and_drag());
+            let painter = ui.painter_at(outer);
+            // Shadow + paper
+            painter.rect_filled(img_rect.translate(egui::vec2(0.0, 1.0)).expand(1.0), CornerRadius::same(2), Color32::from_black_alpha(if self.prefs.dark { 80 } else { 22 }));
+            painter.rect_filled(img_rect, CornerRadius::ZERO, Color32::WHITE);
+            if let Some((_, tex)) = self.textures.get(&cur) {
+                painter.image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                painter.text(img_rect.center(), Align2::CENTER_CENTER, tr("正在渲染…"), FontId::proportional(16.0), Color32::GRAY);
+            }
+            let to_screen = |r: &NormRect| {
+                Rect::from_min_max(
+                    egui::pos2(img_rect.left() + r.x0 * disp.x, img_rect.top() + r.y0 * disp.y),
+                    egui::pos2(img_rect.left() + r.x1 * disp.x, img_rect.top() + r.y1 * disp.y),
+                )
+                .expand(1.5)
+            };
+            let hover_pos = resp.hover_pos();
+            let mut hovered_line = None;
+            for (li, line) in self.pages[cur].lines.iter().enumerate() {
+                let r = to_screen(&line.rect);
+                let sel = self.selected.contains(&(cur, li));
+                let hit = hit_set.contains(&li);
+                let is_hover = hover_pos.is_some_and(|hp| r.contains(hp));
+                if is_hover {
+                    hovered_line = Some(li);
+                }
+                if sel {
+                    painter.rect_filled(r, CornerRadius::same(2), p.accent.gamma_multiply(0.28));
+                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.5, p.accent), StrokeKind::Outside);
+                } else if hit {
+                    painter.rect_filled(r, CornerRadius::same(2), p.hit);
+                } else if is_hover {
+                    painter.rect_filled(r, CornerRadius::same(2), p.accent.gamma_multiply(0.12));
+                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, p.accent.gamma_multiply(0.8)), StrokeKind::Outside);
+                } else if self.prefs.show_boxes {
+                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, Color32::from_rgba_unmultiplied(37, 99, 235, 55)), StrokeKind::Outside);
+                }
+                if let Some((_, fl, _)) = flash_target {
+                    if fl == li {
+                        painter.rect_stroke(r.expand(3.0), CornerRadius::same(3), Stroke::new(2.0, p.accent), StrokeKind::Outside);
+                    }
+                }
+            }
+            if let Some(li) = hovered_line {
+                if self.drag_start.is_none() {
+                    let t = &self.pages[cur].lines[li].text;
+                    resp.clone().on_hover_text_at_pointer(t.clone());
+                }
+            }
+            // Box selection
+            if resp.drag_started() {
+                self.drag_start = resp.interact_pointer_pos();
+            }
+            if let (Some(start), Some(now_pos)) = (self.drag_start, resp.interact_pointer_pos()) {
+                let r = Rect::from_two_pos(start, now_pos);
+                painter.rect_filled(r, CornerRadius::same(2), p.accent.gamma_multiply(0.12));
+                painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, p.accent), StrokeKind::Inside);
+                if resp.drag_stopped() {
+                    let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                    box_select = Some((r, add));
+                }
+            }
+            if resp.drag_stopped() {
+                if let (Some(start), Some(end)) = (self.drag_start, resp.interact_pointer_pos()) {
+                    if box_select.is_none() {
+                        let add = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                        box_select = Some((Rect::from_two_pos(start, end), add));
+                    }
+                }
+                self.drag_start = None;
+            }
+            if resp.clicked() {
+                toggle = hovered_line;
+                if hovered_line.is_none() && !ui.input(|i| i.modifiers.command) {
+                    // Ignore clicks on empty space
+                }
+            }
+            if resp.hovered() && zoom_delta != 1.0 {
+                self.zoom = (self.zoom * zoom_delta).clamp(0.3, 5.0);
+            }
+            // On-screen img_rect, used to convert box selections
+            if let Some((r, add)) = box_select.take() {
+                let nr = NormRect {
+                    x0: (r.left() - img_rect.left()) / disp.x,
+                    y0: (r.top() - img_rect.top()) / disp.y,
+                    x1: (r.right() - img_rect.left()) / disp.x,
+                    y1: (r.bottom() - img_rect.top()) / disp.y,
+                };
+                box_select = Some((Rect::from_min_max(egui::pos2(nr.x0, nr.y0), egui::pos2(nr.x1, nr.y1)), add));
+            }
+        });
+        if let Some(li) = toggle {
+            let key = (cur, li);
+            if !self.selected.remove(&key) {
+                self.selected.insert(key);
+            }
+            self.flash = Some((cur, li, now));
+            self.scroll_to_hit = true;
+        }
+        if let Some((r, add)) = box_select {
+            if r.width() > 0.003 || r.height() > 0.003 {
+                let nr = NormRect { x0: r.left(), y0: r.top(), x1: r.right(), y1: r.bottom() };
+                if !add {
+                    self.selected.retain(|(pg, _)| *pg != cur);
+                }
+                for (li, line) in self.pages[cur].lines.iter().enumerate() {
+                    if line.rect.intersects(&nr) {
+                        self.selected.insert((cur, li));
+                    }
+                }
+            }
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut egui::Ui, icon: Icon, button_label: &str, on_click: impl FnOnce(&mut Self)) {
+        let p = palette(self.prefs.dark);
+        let rect = ui.available_rect_before_wrap();
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        ui.painter().rect_filled(rect, CornerRadius::same(12), if hovering { p.accent_soft } else { p.card });
+        ui.painter().rect_stroke(rect, CornerRadius::same(12), Stroke::new(if hovering { 1.5 } else { 1.0 }, if hovering { p.accent } else { p.border }), StrokeKind::Inside);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.5 - 70.0).max(0.0));
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::same(16), if hovering { p.card } else { p.canvas });
+                icons::paint(ui.painter(), r.shrink(18.0), icon, if hovering { p.accent } else { p.muted });
+                ui.add_space(18.0);
+                if button(ui, Some(Icon::Folder), button_label, Btn::Primary, self.prefs.dark).clicked() {
+                    on_click(self);
+                }
+            });
+        });
+    }
+
+    fn target_view(&mut self, ui: &mut egui::Ui) {
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let now = Self::now(ui.ctx());
+        if self.target.is_none() {
+            self.empty_state(ui, Icon::Table, tr("打开 Word / Excel"), |app| {
+                if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
+                    if let Err(e) = app.open_target(f) {
+                        app.toast(e, true, 0.0);
+                    }
+                }
+            });
+            return;
+        }
+        let mut actions = (false, false, false);
+        let toolbar = card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::symmetric(6, 4));
+        let mut pick = None;
+        match &mut self.target {
+            Some(Target::Excel { doc, sheet, .. }) => {
+                toolbar.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let opts: Vec<(usize, Option<Icon>, &str)> = doc.sheets.iter().enumerate().map(|(i, n)| (i, None, n.as_str())).collect();
+                        // Width-limited so many / long sheet names never push out the target actions
+                        let w = (ui.available_width() - 150.0).max(80.0);
+                        let h = ui.spacing().interact_size.y;
+                        ui.allocate_ui_with_layout(egui::vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
+                            egui::ScrollArea::horizontal().id_salt("sheets_scroll").show(ui, |ui| {
+                                segmented(ui, "sheets", sheet, &opts, false, dark);
+                            });
+                        });
+                        actions = target_actions(ui, self.active, dark);
+                    });
+                });
+                ui.add_space(6.0);
+
+                let s = *sheet;
+                let mut targeted: HashMap<(u32, u32), (usize, String)> = HashMap::new();
+                for (i, m) in self.mappings.iter().enumerate() {
+                    if m.kind == FillKind::ExcelCell && m.enabled {
+                        if let Some((ms, c, r)) = doc.resolve(&m.target, s) {
+                            if ms == s {
+                                targeted.insert((c, r), (i, m.value.clone()));
+                            }
+                        }
+                    }
+                }
+                let (mc, mr) = doc.dims(s);
+                let max_tc = targeted.keys().map(|k| k.0).max().unwrap_or(0);
+                let max_tr = targeted.keys().map(|k| k.1).max().unwrap_or(0);
+                let cols = (mc.max(max_tc) + 3).clamp(8, 60);
+                let rows = (mr.max(max_tr) + 10).clamp(30, 5000);
+                let (cw, rh, hw) = (112.0, 26.0, 46.0);
+                let grid_line = p.border;
+                let text_col = ui.visuals().text_color();
+                card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::same(1)).show(ui, |ui| {
+                    egui::ScrollArea::both().auto_shrink([false, false]).id_salt("xlsgrid").show_rows(ui, rh, rows as usize + 1, |ui, range| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        let clip = ui.clip_rect();
+                        for ri in range {
+                            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(hw + cw * cols as f32, rh), Sense::hover());
+                            // Only the horizontally visible columns are laid out / hit-tested
+                            let x0 = row_rect.left() + hw;
+                            let first_col = ((clip.left() - x0) / cw).floor().max(0.0) as u32 + 1;
+                            let last_col = (((clip.right() - x0) / cw).ceil().max(0.0) as u32).min(cols);
+                            let painter = ui.painter();
+                            // Line numbers
+                            let hr = Rect::from_min_size(row_rect.min, egui::vec2(hw, rh));
+                            painter.rect_filled(hr, CornerRadius::ZERO, ui.visuals().faint_bg_color);
+                            if ri > 0 {
+                                painter.text(hr.center(), Align2::CENTER_CENTER, ri.to_string(), FontId::proportional(11.0), p.muted);
+                            }
+                            for ci in first_col..=last_col {
+                                let r = Rect::from_min_size(row_rect.min + egui::vec2(hw + cw * (ci - 1) as f32, 0.0), egui::vec2(cw, rh));
+                                if ri == 0 {
+                                    painter.rect_filled(r, CornerRadius::ZERO, ui.visuals().faint_bg_color);
+                                    painter.text(r.center(), Align2::CENTER_CENTER, col_letter(ci), FontId::proportional(11.5), p.muted);
+                                    painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.5, grid_line), StrokeKind::Inside);
+                                    continue;
+                                }
+                                let id = ui.scope_id().with(("cell", ci, ri));
+                                let resp = ui.interact(r, id, Sense::click());
+                                let tg = targeted.get(&(ci, ri as u32));
+                                let old = doc.value(s, ci, ri as u32);
+                                if let Some((mi, _)) = tg {
+                                    let active = self.active == Some(*mi);
+                                    painter.rect_filled(r, CornerRadius::ZERO, if active { p.accent.gamma_multiply(0.45) } else { p.accent_soft });
+                                } else if resp.hovered() {
+                                    painter.rect_filled(r, CornerRadius::ZERO, ui.visuals().widgets.hovered.weak_bg_fill);
+                                }
+                                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.5, grid_line), StrokeKind::Inside);
+                                let (txt, col): (&str, _) = match tg {
+                                    Some((_, v)) => (v, p.accent),
+                                    None => (&old, text_col),
+                                };
+                                if !txt.is_empty() {
+                                    let mut job = LayoutJob::simple_singleline(txt.replace('\n', " "), FontId::proportional(12.5), col);
+                                    job.wrap.max_width = cw - 8.0;
+                                    job.wrap.max_rows = 1;
+                                    job.wrap.break_anywhere = true;
+                                    job.wrap.overflow_character = Some('…');
+                                    let g = painter.layout_job(job);
+                                    painter.galley(egui::pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, col);
+                                }
+                                if resp.hovered() {
+                                    let addr = format!("{}{}", col_letter(ci), ri);
+                                    let tip = match tg {
+                                        Some((mi, v)) => trf("{}  ·  映射 #{}\n原值：{}\n新值：{}", &[&addr, &(mi + 1), &(if old.is_empty() { tr("（空）") } else { &old }), &v]),
+                                        None => format!("{addr}\n{}", if old.is_empty() { tr("（空）") } else { &old }),
+                                    };
+                                    resp.clone().on_hover_text(tip);
+                                }
+                                if resp.clicked() {
+                                    pick = Some(Pick::Excel { sheet: s, col: ci, row: ri as u32 });
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            Some(Target::Word { doc, .. }) => {
+                let mut placeholder_map: HashMap<String, usize> = HashMap::new();
+                for (i, m) in self.mappings.iter().enumerate() {
+                    if m.kind == FillKind::WordReplace && !m.target.is_empty() {
+                        placeholder_map.insert(m.target.clone(), i);
+                    }
+                }
+                let mut table_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+                for (i, m) in self.mappings.iter().enumerate() {
+                    if m.kind == FillKind::WordTable {
+                        if let Some(k) = parse_table_target(&m.target) {
+                            table_map.insert(k, i);
+                        }
+                    }
+                }
+                toolbar.show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 150.0).max(80.0);
+                        let h = ui.spacing().interact_size.y;
+                        ui.allocate_ui_with_layout(egui::vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
+                            egui::ScrollArea::horizontal().id_salt("phs").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for (i, ph) in doc.placeholders.iter().enumerate() {
+                                        let used = placeholder_map.contains_key(ph);
+                                        if ui.add(egui::Button::new(RichText::new(ph).small()).selected(used)).clicked() {
+                                            pick = Some(Pick::Placeholder(i));
+                                        }
+                                    }
+                                    if ui.add(egui::Button::new(RichText::new(tr("文末追加")).small())).clicked() {
+                                        pick = Some(Pick::Append);
+                                    }
+                                });
+                            });
+                        });
+                        actions = target_actions(ui, self.active, dark);
+                    });
+                });
+                ui.add_space(4.0);
+                let text_col = ui.visuals().text_color();
+                let ph_index: HashMap<&str, usize> = doc.placeholders.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
+                let mapping_values: Vec<String> = self.mappings.iter().map(|m| m.value.clone()).collect();
+                egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordprev").show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(36, 28))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let shown = doc.blocks.len().min(800);
+                            let width = ui.available_width();
+                            if self.word_heights.len() != shown || (self.word_heights_width - width).abs() > 0.5 {
+                                self.word_heights = vec![0.0; shown];
+                                self.word_heights_width = width;
+                            }
+                            let clip = ui.clip_rect();
+                            let mut tcount = 0;
+                            for (bi, block) in doc.blocks.iter().take(shown).enumerate() {
+                                if matches!(block, Block::Table(_)) {
+                                    tcount += 1;
+                                }
+                                // Off-screen block with a known height: reserve the space, skip layout
+                                let top = ui.cursor().top();
+                                let known = self.word_heights[bi];
+                                if known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
+                                    ui.add_space(known);
+                                    continue;
+                                }
+                                match block {
+                                    Block::Para(text) if text.trim().is_empty() => {
+                                        ui.add_space(6.0);
+                                    }
+                                    Block::Para(text) => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let mut pos = 0;
+                                            for m in PLACEHOLDER_RE.find_iter(text) {
+                                                if m.start() > pos {
+                                                    ui.label(RichText::new(&text[pos..m.start()]).color(text_col));
+                                                }
+                                                let ph = m.as_str();
+                                                let label = match placeholder_map.get(ph) {
+                                                    Some(mi) => RichText::new(format!("{}", mapping_values[*mi])).color(p.accent).background_color(p.accent_soft),
+                                                    None => RichText::new(ph).color(text_col).background_color(p.hit),
+                                                };
+                                                let r = ui.add(egui::Label::new(label).sense(Sense::click())).on_hover_text(ph);
+                                                if r.clicked() {
+                                                    if let Some(i) = ph_index.get(ph) {
+                                                        pick = Some(Pick::Placeholder(*i));
+                                                    }
+                                                }
+                                                pos = m.end();
+                                            }
+                                            if pos < text.len() {
+                                                ui.label(RichText::new(&text[pos..]).color(text_col));
+                                            }
+                                        });
+                                    }
+                                    Block::Table(rows) => {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
+                                        let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+                                        let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(70.0, 220.0);
+                                        for (ri, row) in rows.iter().enumerate() {
+                                            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(cw * ncols as f32, 28.0), Sense::hover());
+                                            if !ui.is_rect_visible(row_rect) {
+                                                continue;
+                                            }
+                                            for (ci, cell) in row.iter().enumerate() {
+                                                let r = Rect::from_min_size(row_rect.min + egui::vec2(cw * ci as f32, 0.0), egui::vec2(cw, 28.0));
+                                                let key = (tcount, ri + 1, ci + 1);
+                                                let resp = ui.interact(r, ui.scope_id().with(("wt", key)), Sense::click());
+                                                let mi = table_map.get(&key);
+                                                if mi.is_some() {
+                                                    ui.painter().rect_filled(r, CornerRadius::ZERO, p.accent_soft);
+                                                } else if resp.hovered() {
+                                                    ui.painter().rect_filled(r, CornerRadius::ZERO, ui.visuals().widgets.hovered.weak_bg_fill);
+                                                }
+                                                ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.8, p.border), StrokeKind::Inside);
+                                                let (t, c) = match mi {
+                                                    Some(i) => (mapping_values[*i].clone(), p.accent),
+                                                    None => (cell.replace('\n', " "), text_col),
+                                                };
+                                                let mut job = LayoutJob::simple_singleline(t, FontId::proportional(12.5), c);
+                                                job.wrap.max_width = cw - 8.0;
+                                                job.wrap.max_rows = 1;
+                                                job.wrap.break_anywhere = true;
+                                                job.wrap.overflow_character = Some('…');
+                                                let g = ui.painter().layout_job(job);
+                                                ui.painter().galley(egui::pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, c);
+                                                let resp = if resp.hovered() {
+                                                    resp.on_hover_text(trf("表格{} 第{}行 第{}列\n{}", &[&key.0, &key.1, &key.2, &(if cell.is_empty() { tr("（空）") } else { cell })]))
+                                                } else {
+                                                    resp
+                                                };
+                                                if resp.clicked() {
+                                                    pick = Some(Pick::Table { t: key.0, r: key.1, c: key.2 });
+                                                }
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                                self.word_heights[bi] = ui.cursor().top() - top;
+                            }
+                            if doc.blocks.len() > 800 {
+                                ui.label(RichText::new(tr("……（仅预览前 800 段）")).color(p.muted));
+                            }
+                        });
+                });
+            }
+            None => {}
+        }
+        if let Some(pk) = pick {
+            self.apply_pick(pk, now);
+        }
+        let (open, reload, close) = actions;
+        if open {
+            if let Some(t) = &self.target {
+                open_external(t.path());
+            }
+        }
+        if reload {
+            self.reload_target();
+        }
+        if close {
+            self.target = None;
+        }
+    }
+
+    fn overlays(&mut self, ctx: &egui::Context) {
+        let p = palette(self.prefs.dark);
+        let now = Self::now(ctx);
+        // Drop-file hint
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
+            painter.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(110));
+            painter.text(screen.center(), Align2::CENTER_CENTER, tr("松开以打开"), FontId::proportional(18.0), Color32::WHITE);
+        }
+        // Toast
+        self.toasts.retain(|t| t.until > now);
+        if !self.toasts.is_empty() {
+            egui::Area::new(egui::Id::unique("toasts")).anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                for t in &self.toasts {
+                    egui::Frame::new()
+                        .fill(ui.visuals().window_fill)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 9))
+                        .shadow(ui.visuals().popup_shadow)
+                        .show(ui, |ui| {
+                            ui.set_max_width(420.0);
+                            ui.horizontal(|ui| {
+                                if t.err {
+                                    icons::show(ui, Icon::Alert, 15.0, p.err);
+                                } else {
+                                    icons::show(ui, Icon::Check, 15.0, p.ok);
+                                }
+                                ui.label(&t.text);
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+            // Wake exactly when the next toast expires instead of polling
+            let next = self.toasts.iter().map(|t| t.until).fold(f64::INFINITY, f64::min);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((next - now).max(0.01)));
+        }
+        // Clear the flash highlight when it ends even if nothing else repaints
+        if let Some((_, _, t)) = self.flash {
+            let left = t + 1.5 - now;
+            if left > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+            }
+        }
+        // Password
+        if let Some((path, mut pw, wrong)) = self.password.take() {
+            let mut submit = false;
+            let mut cancel = false;
+            egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.heading(tr("需要密码"));
+                ui.label(RichText::new(file_name(&path)).color(p.muted));
+                if wrong {
+                    ui.label(RichText::new(tr("密码错误，请重试")).color(p.err));
+                }
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut pw).password(true).hint_text(tr("输入 PDF 打开密码")).desired_width(f32::INFINITY));
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    submit = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, tr("打开"), self.prefs.dark).clicked() {
+                        submit = true;
+                    }
+                    if ui.button(tr("取消")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+            if submit {
+                self.open_pdf(path, Some(pw));
+            } else if !cancel {
+                self.password = Some((path, pw, wrong));
+            }
+        }
+        // Result report
+        if let Some(rep) = &self.report {
+            let mut close = false;
+            let out = rep.out.clone();
+            egui::Modal::new(egui::Id::unique("report")).show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.heading(&rep.title);
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for l in &rep.lines {
+                        ui.horizontal(|ui| {
+                            if let Some(rest) = l.strip_prefix('✔') {
+                                icons::show(ui, Icon::Check, 14.0, p.ok);
+                                ui.label(rest.trim_start());
+                            } else if let Some(rest) = l.strip_prefix('✘') {
+                                icons::show(ui, Icon::Close, 14.0, p.err);
+                                ui.label(RichText::new(rest.trim_start()).color(p.err));
+                            } else {
+                                ui.label(l);
+                            }
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if let Some(o) = &out {
+                        if primary_button(ui, tr("打开文件"), self.prefs.dark).clicked() {
+                            open_external(o);
+                            close = true;
+                        }
+                        if ui.button(tr("打开所在文件夹")).clicked() {
+                            reveal(o);
+                            close = true;
+                        }
+                    }
+                    if ui.button(tr("关闭")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.report = None;
+            }
+        }
+        self.update_dialog(ctx);
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        use crate::update::{self, State};
+        if !self.updater.dialog {
+            return;
+        }
+        let p = palette(self.prefs.dark);
+        let dark = self.prefs.dark;
+        let mut close = false;
+        let mut install = false;
+        let mut restart = None;
+        let modal = egui::Modal::new(egui::Id::unique("update")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            match &self.updater.state {
+                State::Available(r) | State::Downloading(r) => {
+                    ui.heading(trf("发现新版本 v{}", &[&r.version]));
+                    ui.label(RichText::new(trf("当前版本 v{}", &[&update::CURRENT])).color(p.muted));
+                    if !r.notes.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            ui.label(&r.notes);
+                        });
+                    }
+                    ui.add_space(10.0);
+                    if matches!(self.updater.state, State::Downloading(_)) {
+                        ui.horizontal(|ui| {
+                            spinner(ui, p.accent);
+                            ui.label(tr("正在下载更新…"));
+                        });
+                        ui.add_space(6.0);
+                        if ui.button(tr("后台下载")).clicked() {
+                            close = true;
+                        }
+                    } else {
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, tr("立即更新"), dark).clicked() {
+                                install = true;
+                            }
+                            if button(ui, Some(Icon::External), tr("查看发布页"), Btn::Secondary, dark).clicked() {
+                                update::open_page(&r.page);
+                            }
+                            if ui.button(tr("稍后")).clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                }
+                State::Ready { version, exe } => {
+                    ui.heading(trf("v{} 已下载完成", &[version]));
+                    ui.label(tr("重启程序后即可使用新版本。"));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, tr("立即重启"), dark).clicked() {
+                            restart = Some(exe.clone());
+                        }
+                        if ui.button(tr("稍后")).clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                State::Idle | State::Checking => close = true,
+            }
+        });
+        if install {
+            self.updater.install(ctx);
+        }
+        if let Some(exe) = restart {
+            update::restart(ctx, &exe);
+        }
+        if close || modal.should_close() {
+            self.updater.dialog = false;
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (copy, select_all, open, next, prev, esc) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                i.modifiers.command && i.key_pressed(Key::A),
+                i.modifiers.command && i.key_pressed(Key::O),
+                i.key_pressed(Key::PageDown) || (!i.modifiers.any() && i.key_pressed(Key::ArrowRight)),
+                i.key_pressed(Key::PageUp) || (!i.modifiers.any() && i.key_pressed(Key::ArrowLeft)),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if copy {
+            self.copy_selection(ctx);
+        }
+        if select_all {
+            let keys: Vec<_> = self.hits().iter().map(|h| (h.page, h.idx)).collect();
+            self.selected.extend(keys);
+        }
+        if open {
+            if let Some(f) = self.dialog().add_filter("PDF", &["pdf"]).pick_file() {
+                self.open_pdf(f, None);
+            }
+        }
+        if next && self.current + 1 < self.pages.len() {
+            self.current += 1;
+        }
+        if prev && self.current > 0 {
+            self.current -= 1;
+        }
+        if esc {
+            self.selected.clear();
+            self.active = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "prefs", &self.prefs);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_worker(&ctx);
+        if let Some((msg, err)) = self.updater.poll() {
+            self.toast(msg, err, Self::now(&ctx));
+        }
+        self.handle_drops(&ctx);
+        self.compute_hits();
+        self.shortcuts(&ctx);
+        self.compute_hits();
+        let p = palette(self.prefs.dark);
+        let m = |l: i8, r: i8, t: i8, b: i8| egui::Margin { left: l, right: r, top: t, bottom: b };
+        const G: i8 = 10; // outer gap
+        const H: i8 = 4; // half gap between cards
+        // Canvas behind the cards (panel outer margins are not painted)
+        ui.painter().rect_filled(ctx.content_rect(), CornerRadius::ZERO, p.canvas);
+
+        egui::Panel::top("top")
+            .exact_size(52.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(m(16, 0, 0, 0)))
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("mapping")
+            .resizable(true)
+            .default_size(240.0)
+            .min_size(120.0)
+            .show_separator_line(false)
+            .frame(card_frame(&p, m(G, G, H, G)).inner_margin(egui::Margin::symmetric(12, 10)))
+            .show(ui, |ui| self.mapping_panel(ui));
+        let has_pdf = !self.pages.is_empty();
+        if has_pdf {
+            egui::Panel::left("pages")
+                .resizable(true)
+                .default_size(160.0)
+                .min_size(120.0)
+                .max_size(280.0)
+                .show_separator_line(false)
+                .frame(card_frame(&p, m(G, H, 0, H)).inner_margin(egui::Margin::same(6)))
+                .show(ui, |ui| self.pages_panel(ui));
+        }
+        egui::Panel::right("text")
+            .resizable(true)
+            .default_size(400.0)
+            .min_size(290.0)
+            .show_separator_line(false)
+            .frame(card_frame(&p, m(H, G, 0, H)))
+            .show(ui, |ui| self.text_panel(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas).inner_margin(m(if has_pdf { H } else { G }, H, 0, H))).show(ui, |ui| match self.tab {
+            CenterTab::Pdf => self.pdf_view(ui),
+            CenterTab::Target => self.target_view(ui),
+        });
+        self.overlays(&ctx);
+        if crate::chrome::active() {
+            // After every panel and overlay, so all popups shown this pass are registered.
+            // While a menu or modal is open every click must reach egui (e.g. to close it).
+            let blocked = ctx.any_popup_open() || ctx.memory(|m| m.top_modal_layer().is_some());
+            let (bar, holes) = &self.caption;
+            crate::chrome::set_caption(&ctx, (!blocked).then_some(*bar), holes);
+        } else {
+            resize_edges(&ctx);
+        }
+    }
+}
+
+/// Right side of the target toolbar: returns (open original, reload, close)
+fn target_actions(ui: &mut egui::Ui, active: Option<usize>, dark: bool) -> (bool, bool, bool) {
+    let p = palette(dark);
+    let mut out = (false, false, false);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        out.2 = icons::button(ui, Icon::Close, tr("关闭目标文档")).clicked();
+        out.1 = icons::button(ui, Icon::Refresh, tr("重新载入")).clicked();
+        out.0 = icons::button(ui, Icon::External, tr("打开原文件")).clicked();
+        if let Some(i) = active {
+            ui.add_space(6.0);
+            badge(ui, &format!("#{}", i + 1), p.accent);
+        }
+    });
+    out
+}
+
+/// Resize edges driven by egui, only used when the native subclass could not be installed
+/// (not needed when maximized)
+fn resize_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection as D};
+    if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+        return;
+    }
+    let r = ctx.content_rect();
+    let (e, c) = (5.0, 10.0); // Edge and corner widths
+    let zones = [
+        (Rect::from_min_max(r.min, r.min + Vec2::splat(c)), D::NorthWest, CursorIcon::ResizeNorthWest),
+        (Rect::from_min_max(Pos2::new(r.right() - c, r.top()), Pos2::new(r.right(), r.top() + c)), D::NorthEast, CursorIcon::ResizeNorthEast),
+        (Rect::from_min_max(Pos2::new(r.left(), r.bottom() - c), Pos2::new(r.left() + c, r.bottom())), D::SouthWest, CursorIcon::ResizeSouthWest),
+        (Rect::from_min_max(r.max - Vec2::splat(c), r.max), D::SouthEast, CursorIcon::ResizeSouthEast),
+        (Rect::from_min_max(r.min, Pos2::new(r.right(), r.top() + e)), D::North, CursorIcon::ResizeNorth),
+        (Rect::from_min_max(Pos2::new(r.left(), r.bottom() - e), r.max), D::South, CursorIcon::ResizeSouth),
+        (Rect::from_min_max(r.min, Pos2::new(r.left() + e, r.bottom())), D::West, CursorIcon::ResizeWest),
+        (Rect::from_min_max(Pos2::new(r.right() - e, r.top()), r.max), D::East, CursorIcon::ResizeEast),
+    ];
+    egui::Area::new(egui::Id::unique("window_resize_edges"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(r.min)
+        .show(ctx, |ui| {
+            for (i, (rect, dir, cursor)) in zones.into_iter().enumerate() {
+                let resp = ui.interact(rect, ui.scope_id().with(i), Sense::drag()).on_hover_cursor(cursor);
+                if resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            }
+        });
+}

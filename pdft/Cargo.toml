@@ -1,0 +1,51 @@
+[package]
+name = "pdft"
+version = "1.0.0"
+edition = "2024"
+description = "PDF Text Export：PDF 文字提取 / OCR / 填充到 Word、Excel"
+license = "MIT"
+repository = "https://github.com/oxygen-26/PDFTextExport"
+
+[[bin]]
+name = "PDFTextExport"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37.0", features = ["persistence"] }
+pdfium-render = "0.9.6"
+memmap2 = "0.9.12"
+regex = "1.13.2"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+umya-spreadsheet = "2"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+windows = { version = "0.62.2", features = [
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Globalization",
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Cryptography",
+    "Security_Cryptography_Core",
+    "Web_Http",
+    "Web_Http_Filters",
+    "Web_Http_Headers",
+    "Win32_System_WinRT",
+    "Win32_Globalization",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"

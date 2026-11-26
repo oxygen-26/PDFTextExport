@@ -1,0 +1,98 @@
+# Builds on every push / PR. On main, publishes a GitHub Release when the version in
+# pdft/Cargo.toml has no release yet: bump the version, push, and the release (and the
+# in-app OTA update) follow automatically.
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: pdft
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pdft
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+
+      - name: Read version
+        id: ver
+        run: echo "version=$(cargo pkgid | sed 's/.*[#@]//')" >> "$GITHUB_OUTPUT"
+
+      - name: Regenerate third-party licenses
+        run: ./scripts/licenses.sh
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          mkdir -p dist/pkg
+          cp target/release/PDFTextExport.exe dist/
+          (cd dist && sha256sum PDFTextExport.exe | sed 's/ \*/  /' > PDFTextExport.exe.sha256)
+          cp target/release/PDFTextExport.exe ../LICENSE THIRD_PARTY_LICENSES.txt dist/pkg/
+          (cd dist/pkg && 7z a -tzip "../PDFTextExport-v$v-windows-x64.zip" . > /dev/null)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDFTextExport-${{ steps.ver.outputs.version }}
+          path: |
+            pdft/dist/PDFTextExport.exe
+            pdft/dist/PDFTextExport.exe.sha256
+            pdft/dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PDFTextExport-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: Publish release if this version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "$TAG is already released; bump the version in pdft/Cargo.toml to publish a new one."
+            exit 0
+          fi
+          gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "PDF Text Export $TAG" \
+            --generate-notes

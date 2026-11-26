@@ -1,0 +1,300 @@
+//! Line vector icons (24x24 grid, stroked) replacing emoji
+use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Vec2};
+use std::f32::consts::TAU;
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Search,
+    Close,
+    ChevronLeft,
+    ChevronRight,
+    Plus,
+    Minus,
+    Trash,
+    Settings,
+    Sun,
+    Moon,
+    Check,
+    Alert,
+    File,
+    Folder,
+    Copy,
+    Download,
+    Refresh,
+    Scan,
+    TextBox,
+    ArrowDown,
+    ArrowRight,
+    Bookmark,
+    Wand,
+    Table,
+    External,
+}
+
+/// Paint an icon inside rect
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let s = rect.width().min(rect.height()) / 24.0;
+    let o = rect.center() - Vec2::splat(12.0 * s);
+    let p = |x: f32, y: f32| Pos2::new(o.x + x * s, o.y + y * s);
+    let w = (1.6 * s).max(1.1);
+    let st = Stroke::new(w, color);
+    let line = |pts: Vec<Pos2>| painter.add(Shape::line(pts, st));
+    let circle = |c: Pos2, r: f32| painter.circle_stroke(c, r * s, st);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| {
+        painter.rect_stroke(Rect::from_min_max(p(x0, y0), p(x1, y1)), CornerRadius::same((r * s).round() as u8), st, egui::StrokeKind::Middle)
+    };
+    match icon {
+        Icon::Search => {
+            circle(p(11.0, 11.0), 6.5);
+            line(vec![p(16.0, 16.0), p(20.5, 20.5)]);
+        }
+        Icon::Close => {
+            line(vec![p(6.5, 6.5), p(17.5, 17.5)]);
+            line(vec![p(17.5, 6.5), p(6.5, 17.5)]);
+        }
+        Icon::ChevronLeft => {
+            line(vec![p(14.5, 6.0), p(8.5, 12.0), p(14.5, 18.0)]);
+        }
+        Icon::ChevronRight => {
+            line(vec![p(9.5, 6.0), p(15.5, 12.0), p(9.5, 18.0)]);
+        }
+        Icon::Plus => {
+            line(vec![p(12.0, 5.5), p(12.0, 18.5)]);
+            line(vec![p(5.5, 12.0), p(18.5, 12.0)]);
+        }
+        Icon::Minus => {
+            line(vec![p(5.5, 12.0), p(18.5, 12.0)]);
+        }
+        Icon::Trash => {
+            line(vec![p(4.5, 6.5), p(19.5, 6.5)]);
+            line(vec![p(9.5, 6.5), p(9.5, 4.0), p(14.5, 4.0), p(14.5, 6.5)]);
+            line(vec![p(6.5, 6.5), p(7.5, 20.0), p(16.5, 20.0), p(17.5, 6.5)]);
+            line(vec![p(10.5, 10.5), p(10.5, 16.0)]);
+            line(vec![p(13.5, 10.5), p(13.5, 16.0)]);
+        }
+        Icon::Settings => {
+            circle(p(12.0, 12.0), 3.0);
+            circle(p(12.0, 12.0), 7.0);
+            let teeth = Stroke::new(w * 1.8, color);
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                let (c, sn) = (a.cos(), a.sin());
+                painter.line_segment([p(12.0 + 7.0 * c, 12.0 + 7.0 * sn), p(12.0 + 9.5 * c, 12.0 + 9.5 * sn)], teeth);
+            }
+        }
+        Icon::Sun => {
+            circle(p(12.0, 12.0), 4.0);
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                let (c, sn) = (a.cos(), a.sin());
+                line(vec![p(12.0 + 7.0 * c, 12.0 + 7.0 * sn), p(12.0 + 9.5 * c, 12.0 + 9.5 * sn)]);
+            }
+        }
+        Icon::Moon => {
+            // Outer circle minus an offset circle at top-right forms a crescent
+            let (c1, r1) = ((12.0_f32, 12.0_f32), 8.5_f32);
+            let (c2, r2) = ((17.0_f32, 7.0_f32), 7.0_f32);
+            let n = 64;
+            let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+            for (c, r, other, ro, outside) in [(c1, r1, c2, r2, true), (c2, r2, c1, r1, false)] {
+                for i in 0..n {
+                    let a0 = i as f32 * TAU / n as f32;
+                    let a1 = (i + 1) as f32 * TAU / n as f32;
+                    let q0 = (c.0 + r * a0.cos(), c.1 + r * a0.sin());
+                    let q1 = (c.0 + r * a1.cos(), c.1 + r * a1.sin());
+                    let keep = |q: (f32, f32)| if outside { dist(q, other) >= ro } else { dist(q, other) <= ro };
+                    if keep(q0) && keep(q1) {
+                        painter.line_segment([p(q0.0, q0.1), p(q1.0, q1.1)], st);
+                    }
+                }
+            }
+        }
+        Icon::Check => {
+            line(vec![p(5.5, 12.5), p(10.0, 17.0), p(18.5, 7.5)]);
+        }
+        Icon::Alert => {
+            circle(p(12.0, 12.0), 9.0);
+            line(vec![p(12.0, 7.5), p(12.0, 13.0)]);
+            painter.circle_filled(p(12.0, 16.5), w * 0.8, color);
+        }
+        Icon::File => {
+            line(vec![p(14.0, 3.0), p(6.0, 3.0), p(6.0, 21.0), p(18.0, 21.0), p(18.0, 7.0), p(14.0, 3.0), p(14.0, 7.0), p(18.0, 7.0)]);
+            line(vec![p(9.0, 12.5), p(15.0, 12.5)]);
+            line(vec![p(9.0, 16.0), p(15.0, 16.0)]);
+        }
+        Icon::Folder => {
+            line(vec![p(3.5, 6.0), p(9.5, 6.0), p(11.5, 8.5), p(20.5, 8.5), p(20.5, 19.0), p(3.5, 19.0), p(3.5, 6.0)]);
+        }
+        Icon::Copy => {
+            rect(8.5, 8.5, 20.0, 20.0, 2.0);
+            line(vec![p(4.0, 15.5), p(4.0, 4.0), p(15.5, 4.0)]);
+        }
+        Icon::Download => {
+            line(vec![p(12.0, 4.0), p(12.0, 15.0)]);
+            line(vec![p(7.5, 10.5), p(12.0, 15.0), p(16.5, 10.5)]);
+            line(vec![p(4.5, 15.5), p(4.5, 19.5), p(19.5, 19.5), p(19.5, 15.5)]);
+        }
+        Icon::Refresh => {
+            let n = 40;
+            let (a0, a1) = (-1.2_f32, 4.3_f32);
+            let pts: Vec<Pos2> = (0..=n).map(|i| {
+                let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+            }).collect();
+            line(pts);
+            let (ex, ey) = (12.0 + 7.5 * a0.cos(), 12.0 + 7.5 * a0.sin());
+            line(vec![p(ex - 4.5, ey - 0.8), p(ex, ey), p(ex + 0.4, ey + 4.5)]);
+        }
+        Icon::Scan => {
+            line(vec![p(4.0, 9.0), p(4.0, 4.0), p(9.0, 4.0)]);
+            line(vec![p(15.0, 4.0), p(20.0, 4.0), p(20.0, 9.0)]);
+            line(vec![p(20.0, 15.0), p(20.0, 20.0), p(15.0, 20.0)]);
+            line(vec![p(9.0, 20.0), p(4.0, 20.0), p(4.0, 15.0)]);
+            line(vec![p(7.5, 12.0), p(16.5, 12.0)]);
+        }
+        Icon::TextBox => {
+            rect(3.5, 5.5, 20.5, 18.5, 2.0);
+            line(vec![p(7.5, 10.0), p(16.5, 10.0)]);
+            line(vec![p(7.5, 14.0), p(13.5, 14.0)]);
+        }
+        Icon::ArrowDown => {
+            line(vec![p(12.0, 4.5), p(12.0, 19.5)]);
+            line(vec![p(6.5, 14.0), p(12.0, 19.5), p(17.5, 14.0)]);
+        }
+        Icon::ArrowRight => {
+            line(vec![p(4.5, 12.0), p(19.5, 12.0)]);
+            line(vec![p(14.0, 6.5), p(19.5, 12.0), p(14.0, 17.5)]);
+        }
+        Icon::Bookmark => {
+            line(vec![p(6.5, 3.5), p(17.5, 3.5), p(17.5, 20.5), p(12.0, 16.0), p(6.5, 20.5), p(6.5, 3.5)]);
+        }
+        Icon::Wand => {
+            line(vec![p(4.0, 20.0), p(14.5, 9.5)]);
+            line(vec![p(17.0, 2.5), p(17.0, 7.5)]);
+            line(vec![p(14.5, 5.0), p(19.5, 5.0)]);
+            line(vec![p(20.0, 10.5), p(20.0, 13.5)]);
+            line(vec![p(18.5, 12.0), p(21.5, 12.0)]);
+            line(vec![p(9.0, 3.5), p(9.0, 6.5)]);
+            line(vec![p(7.5, 5.0), p(10.5, 5.0)]);
+        }
+        Icon::Table => {
+            rect(3.5, 4.5, 20.5, 19.5, 2.0);
+            line(vec![p(3.5, 9.5), p(20.5, 9.5)]);
+            line(vec![p(3.5, 14.5), p(20.5, 14.5)]);
+            line(vec![p(10.0, 9.5), p(10.0, 19.5)]);
+        }
+        Icon::External => {
+            line(vec![p(14.0, 4.0), p(20.0, 4.0), p(20.0, 10.0)]);
+            line(vec![p(20.0, 4.0), p(11.0, 13.0)]);
+            line(vec![p(17.5, 14.0), p(17.5, 19.5), p(4.5, 19.5), p(4.5, 6.5), p(10.0, 6.5)]);
+        }
+    }
+}
+
+/// Static icon (not clickable)
+pub fn show(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint(ui.painter(), rect, icon, color);
+    resp
+}
+
+/// Frameless icon button with a light hover background
+pub fn button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {
+    button_sized(ui, icon, tip, ui.spacing().interact_size.y, 16.0)
+}
+
+pub fn small_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {
+    button_sized(ui, icon, tip, 22.0, 14.0)
+}
+
+/// Icon toggle: accent tint while on
+pub fn toggle(ui: &mut egui::Ui, icon: Icon, on: &mut bool, tip: &str) -> Response {
+    let box_size = ui.spacing().interact_size.y;
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    let v = ui.visuals();
+    let accent = v.hyperlink_color;
+    if *on {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), v.selection.bg_fill);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), v.widgets.hovered.weak_bg_fill);
+    }
+    let color = if *on { accent } else if resp.hovered() { v.strong_text_color() } else { v.text_color() };
+    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, color);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum WinCtl {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Window controls for the immersive title bar (min / max / restore / close), full bar height
+pub fn window_button(ui: &mut egui::Ui, kind: WinCtl, tip: &str) -> Response {
+    let size = Vec2::new(46.0, ui.available_height());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let v = ui.visuals();
+    let hot = resp.hovered() || resp.is_pointer_button_down_on();
+    let mut color = v.text_color();
+    if hot {
+        let fill = if kind == WinCtl::Close {
+            color = Color32::WHITE;
+            if resp.is_pointer_button_down_on() { Color32::from_rgb(241, 112, 122) } else { Color32::from_rgb(196, 43, 28) }
+        } else if resp.is_pointer_button_down_on() {
+            v.widgets.active.weak_bg_fill
+        } else {
+            v.widgets.hovered.weak_bg_fill
+        };
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    }
+    // Windows 11 style: 1px lines, 10x10 glyphs
+    let c = rect.center();
+    let st = Stroke::new(1.0, color);
+    let painter = ui.painter();
+    let h = 5.0;
+    match kind {
+        WinCtl::Minimize => {
+            painter.line_segment([Pos2::new(c.x - h, c.y + 0.5), Pos2::new(c.x + h, c.y + 0.5)], st);
+        }
+        WinCtl::Maximize => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(2.0 * h)), CornerRadius::same(1), st, egui::StrokeKind::Inside);
+        }
+        WinCtl::Restore => {
+            let front = Rect::from_min_size(Pos2::new(c.x - h, c.y - h + 2.0), Vec2::splat(2.0 * h - 2.0));
+            painter.rect_stroke(front, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            // Back window: draw only the exposed top and right edges
+            let (x0, y0, x1, y1) = (c.x - h + 2.0, c.y - h, c.x + h, c.y + h - 2.0);
+            painter.add(Shape::line(vec![Pos2::new(x0, front.top()), Pos2::new(x0, y0), Pos2::new(x1, y0), Pos2::new(x1, y1), Pos2::new(front.right(), y1)], st));
+        }
+        WinCtl::Close => {
+            painter.line_segment([Pos2::new(c.x - h, c.y - h), Pos2::new(c.x + h, c.y + h)], st);
+            painter.line_segment([Pos2::new(c.x + h, c.y - h), Pos2::new(c.x - h, c.y + h)], st);
+        }
+    }
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}
+
+fn button_sized(ui: &mut egui::Ui, icon: Icon, tip: &str, box_size: f32, icon_size: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    let enabled = ui.is_enabled();
+    let v = ui.visuals();
+    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+        let fill = if resp.is_pointer_button_down_on() { v.widgets.active.weak_bg_fill } else { v.widgets.hovered.weak_bg_fill };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    let color = if !enabled {
+        v.weak_text_color().gamma_multiply(0.5)
+    } else if resp.hovered() {
+        v.strong_text_color()
+    } else {
+        v.text_color()
+    };
+    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(icon_size)), icon, color);
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+}

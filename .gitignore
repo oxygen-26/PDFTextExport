@@ -1,0 +1,8 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# Rust build output
+/pdft/target/
+# Release exe (built by cargo build --release)
+/PDFTextExport.exe
+*.pdft-tmp.*
