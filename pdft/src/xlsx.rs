@@ -42,7 +42,7 @@ impl ExcelDoc {
 /// Whether to write as a number (avoid losing leading zeros / long IDs)
 pub fn as_number(v: &str) -> Option<f64> {
     let t = v.trim();
-    if t.is_empty() || t.len() > 15 {
+    if t.is_empty() {
         return None;
     }
     let plain = if t.contains(',') {
@@ -56,6 +56,9 @@ pub fn as_number(v: &str) -> Option<f64> {
         t.to_string()
     };
     let digits = plain.trim_start_matches('-');
+    if digits.chars().filter(|c| c.is_ascii_digit()).count() > 15 {
+        return None;
+    }
     if digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0.") {
         return None;
     }
@@ -108,8 +111,11 @@ pub fn fill(
         }
         report.push(format!("✔ {sheet_name}!{coord}"));
     }
-    let tmp = out_path.with_extension("pdft-tmp.xlsx");
-    umya_spreadsheet::writer::xlsx::write(&book, &tmp).map_err(|e| trf("保存 Excel 失败：{}", &[&e]))?;
+    let tmp = crate::docx::temp_path_for(out_path, "pdft-tmp.xlsx");
+    if let Err(e) = umya_spreadsheet::writer::xlsx::write(&book, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(trf("保存 Excel 失败：{}", &[&e]));
+    }
     crate::docx::replace_file(&tmp, out_path)?;
     Ok(report)
 }
@@ -129,8 +135,11 @@ pub fn export_new(path: &Path, lines: &[(usize, &TextLine)]) -> Result<(), Strin
         ws.get_cell_mut(format!("C{r}").as_str()).set_value_string(l.text.clone());
     }
     ws.get_column_dimension_mut("C").set_width(80.0);
-    let tmp = path.with_extension("pdft-tmp.xlsx");
-    umya_spreadsheet::writer::xlsx::write(&book, &tmp).map_err(|e| trf("保存 Excel 失败：{}", &[&e]))?;
+    let tmp = crate::docx::temp_path_for(path, "pdft-tmp.xlsx");
+    if let Err(e) = umya_spreadsheet::writer::xlsx::write(&book, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(trf("保存 Excel 失败：{}", &[&e]));
+    }
     crate::docx::replace_file(&tmp, path)
 }
 
@@ -140,6 +149,8 @@ mod tests {
     #[test]
     fn numbers() {
         assert_eq!(as_number("1,234.50"), Some(1234.5));
+        assert_eq!(as_number("1,234,567,890.12"), Some(1234567890.12));
+        assert_eq!(as_number("-1,234,567,890.12"), Some(-1234567890.12));
         assert_eq!(as_number("00123"), None);
         assert_eq!(as_number("0.5"), Some(0.5));
         assert_eq!(as_number("110101199001011234"), None);

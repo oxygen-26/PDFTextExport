@@ -112,6 +112,7 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> Option<u32> {
     // Screen coordinates, signed (multi-monitor setups can be negative)
     let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
     let layout = LAYOUT.lock().ok()?;
+    let caption = layout.caption?;
     unsafe {
         if !ScreenToClient(hwnd, &mut p).as_bool() {
             return None;
@@ -146,7 +147,6 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> Option<u32> {
             }
         }
     }
-    let caption = layout.caption?;
     (caption.contains(p) && !layout.holes.iter().any(|h| h.contains(p))).then_some(HTCAPTION)
 }
 
@@ -190,8 +190,9 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 return r;
             }
             WM_WINDOWPOSCHANGED if MOVING.load(Ordering::Relaxed) => {
-                let pos = &*(lp.0 as *const WINDOWPOS);
-                if pos.flags.contains(SWP_NOSIZE) {
+                if let Some(pos) = (lp.0 as *const WINDOWPOS).as_ref()
+                    && pos.flags.contains(SWP_NOSIZE)
+                {
                     MOVED.store(true, Ordering::Relaxed);
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }

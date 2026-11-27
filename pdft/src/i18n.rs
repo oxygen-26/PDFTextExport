@@ -334,6 +334,9 @@ static TABLE: &[[&str; 3]] = &[
     ["找不到程序所在目录", "Can't find the program folder", "アプリフォルダーが見つかりません"],
     ["无法写入程序目录（{}），请手动下载新版本", "Can't write to the program folder ({}); please download the new version manually", "アプリフォルダーに書き込めません（{}）。手動でダウンロードしてください"],
     ["无法替换程序文件：{}", "Can't replace the program file: {}", "アプリファイルを置換できません：{}"],
+    ["无法恢复原程序文件（备份位于 {}）：{}", "Failed to restore original program (backup at {}): {}", "元のプログラムを復元できません（バックアップ：{}）：{}"],
+    ["请求超时", "Request timed out", "リクエストがタイムアウトしました"],
+    ["无效的更新地址", "Invalid update URL", "無効な更新 URL です"],
 ];
 
 #[cfg(test)]

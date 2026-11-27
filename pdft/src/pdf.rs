@@ -29,6 +29,7 @@ pub enum Evt {
     NeedPassword { path: PathBuf, wrong: bool },
     Page { doc_id: u64, page: usize, lines: Vec<TextLine>, ocr_lang: Option<String>, note: Option<String> },
     Rendered { doc_id: u64, page: usize, width: u32, image: egui::ColorImage },
+    RenderFailed { doc_id: u64, page: usize, width: u32 },
     Finished { doc_id: u64 },
     Error(String),
 }
@@ -44,14 +45,32 @@ fn bind_pdfium() -> Result<Pdfium, String> {
         .unwrap_or_else(std::env::temp_dir)
         .join("PDFT");
     std::fs::create_dir_all(&dir).map_err(|e| trf("无法创建目录 {}: {}", &[&dir.display(), &e]))?;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            if n.starts_with("pdfium-") && n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     let path = dir.join("pdfium-8125.dll");
-    let need_write = std::fs::metadata(&path).map(|m| m.len() != PDFIUM_DLL.len() as u64).unwrap_or(true);
-    if need_write {
+    let has_valid = |p: &std::path::Path| std::fs::read(p).is_ok_and(|b| b == PDFIUM_DLL);
+    if !has_valid(&path) {
         let tmp = dir.join(format!("pdfium-{}.tmp", std::process::id()));
         std::fs::write(&tmp, PDFIUM_DLL).map_err(|e| trf("无法写出 pdfium 组件: {}", &[&e]))?;
         if std::fs::rename(&tmp, &path).is_err() {
-            // May be in use by another instance; use a temp file
-            return Pdfium::bind_to_library(&tmp).map(Pdfium::new).map_err(|e| trf("加载 pdfium 失败: {}", &[&(format!("{:?}", e))]));
+            if has_valid(&path) {
+                let _ = std::fs::remove_file(&tmp);
+            } else {
+                let res = Pdfium::bind_to_library(&tmp)
+                    .map(Pdfium::new)
+                    .map_err(|e| trf("加载 pdfium 失败: {}", &[&(format!("{:?}", e))]));
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return res;
+            }
         }
     }
     Pdfium::bind_to_library(&path)
@@ -438,7 +457,7 @@ pub fn spawn(ctx: egui::Context) -> Worker {
                 Err(e) => {
                     send(Evt::Error(e.clone()));
                     while let Ok(cmd) = cmd_rx.recv() {
-                        if !matches!(cmd, Cmd::OcrDone) {
+                        if matches!(cmd, Cmd::Open { .. } | Cmd::Reprocess { .. }) {
                             send(Evt::Error(e.clone()));
                         }
                     }
@@ -481,12 +500,11 @@ pub fn spawn(ctx: egui::Context) -> Worker {
                 for cmd in cmds {
                     match cmd {
                         Cmd::Open { path, password } => {
-                            st.queue.clear();
-                            st.renders.clear();
-                            st.deferred = None;
-                            st.doc = None;
                             match pdfium.load_pdf_from_file(&path, password.as_deref()) {
                                 Ok(d) => {
+                                    st.queue.clear();
+                                    st.renders.clear();
+                                    st.deferred = None;
                                     st.doc_id += 1;
                                     let sizes: Vec<(f32, f32)> =
                                         d.pages().iter().map(|p| (p.width().value, p.height().value)).collect();
@@ -525,8 +543,9 @@ pub fn spawn(ctx: egui::Context) -> Worker {
 
                 // 1. Previews first: they are what the user is looking at
                 if let Some((page, width)) = st.take_render() {
-                    if let Some(image) = st.doc.as_ref().and_then(|d| render_page(d, page, width)) {
-                        send(Evt::Rendered { doc_id: st.doc_id, page, width, image });
+                    match st.doc.as_ref().and_then(|d| render_page(d, page, width)) {
+                        Some(image) => send(Evt::Rendered { doc_id: st.doc_id, page, width, image }),
+                        None => send(Evt::RenderFailed { doc_id: st.doc_id, page, width }),
                     }
                     continue;
                 }
@@ -605,6 +624,7 @@ mod tests {
                     println!("render p{page} w{width} -> {:?} at {:?} (pages done: {pages})", image.size, t0.elapsed());
                     renders.push((page, width));
                 }
+                Evt::RenderFailed { .. } => {}
                 Evt::Page { ocr_lang, note, .. } => {
                     pages += 1;
                     ocr_pages += ocr_lang.is_some() as usize;

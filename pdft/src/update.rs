@@ -143,21 +143,53 @@ pub fn restart(ctx: &egui::Context, exe: &Path) {
 }
 
 pub fn open_page(url: &str) {
-    let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    if validate_github_url(url).is_ok() {
+        let _ = std::process::Command::new("explorer.exe").arg(url).spawn();
+    }
 }
 
 /// Delete exes left behind by previous updates (best effort; one may still be exiting)
 pub fn cleanup() {
     let Ok(exe) = std::env::current_exe() else { return };
     let (Some(dir), Some(name)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = name.to_ascii_lowercase();
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let n = e.file_name();
-        let n = n.to_string_lossy();
-        if n.starts_with(name) && (n.ends_with(".old") || n.ends_with(".new")) {
+        let nl = n.to_string_lossy().to_ascii_lowercase();
+        if !nl.starts_with(&prefix) {
+            continue;
+        }
+        if nl.ends_with(".old") {
+            let _ = std::fs::remove_file(e.path());
+        } else if nl.ends_with(".new")
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|d| d > std::time::Duration::from_secs(600)))
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+fn validate_github_url(raw: &str) -> Result<(), String> {
+    let rest = raw.strip_prefix("https://").ok_or_else(|| tr("无效的更新地址").to_string())?;
+    if rest.is_empty() || rest.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err(tr("无效的更新地址").into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(tr("无效的更新地址").into());
+    }
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    let ok = host == "github.com"
+        || host == "api.github.com"
+        || host == "objects.githubusercontent.com"
+        || (host.ends_with(".githubusercontent.com") && host.len() > ".githubusercontent.com".len());
+    if !ok {
+        return Err(tr("无效的更新地址").into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- GitHub
@@ -181,42 +213,78 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-/// "v1.2.3" / "1.2.3-beta" -> [1, 2, 3]
-fn parse_version(s: &str) -> [u64; 3] {
-    let core = s.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next().unwrap_or("");
-    let mut out = [0; 3];
-    for (slot, part) in out.iter_mut().zip(core.split('.')) {
-        *slot = part.parse().unwrap_or(0);
+/// "v1.2.3.1" / "1.2.3-beta" -> (numeric components without trailing zeros, is_stable)
+fn parse_version(s: &str) -> (Vec<u64>, bool) {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let no_build = s.split('+').next().unwrap_or("");
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (no_build, false),
+    };
+    let mut nums: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    while nums.last() == Some(&0) && nums.len() > 1 {
+        nums.pop();
     }
-    out
+    (nums, !pre)
+}
+
+fn wait_async<T, R>(
+    op: T,
+    secs: u64,
+    join: impl FnOnce(T) -> windows::core::Result<R> + Send + 'static,
+    cancel: impl FnOnce(&T),
+) -> Result<R, String>
+where
+    T: Clone + Send + 'static,
+    R: Send + 'static,
+{
+    let op_cancel = op.clone();
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        crate::ocr::init_thread();
+        let _ = tx.send(join(op));
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(res) => res.map_err(err),
+        Err(_) => {
+            cancel(&op_cancel);
+            Err(tr("请求超时").into())
+        }
+    }
 }
 
 fn fetch_latest() -> Result<Option<Release>, String> {
     let c = client().map_err(err)?;
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let resp = c.GetAsync(&uri(&url)?).and_then(|op| op.join()).map_err(err)?;
+    let op = c.GetAsync(&uri(&url)?).map_err(err)?;
+    let resp = wait_async(op, 30, |o| o.join(), |o| { let _ = o.Cancel(); })?;
     // No release published yet
     if resp.StatusCode().map_err(err)? == HttpStatusCode::NotFound {
         return Ok(None);
     }
     resp.EnsureSuccessStatusCode().map_err(err)?;
-    let body = resp.Content().and_then(|c| c.ReadAsStringAsync()).and_then(|op| op.join()).map_err(err)?;
+    let read_op = resp.Content().and_then(|c| c.ReadAsStringAsync()).map_err(err)?;
+    let body = wait_async(read_op, 30, |o| o.join(), |o| { let _ = o.Cancel(); })?;
     let rel: GhRelease = serde_json::from_str(&body.to_string()).map_err(|e| e.to_string())?;
     if parse_version(&rel.tag_name) <= parse_version(CURRENT) {
         return Ok(None);
     }
+    validate_github_url(&rel.html_url)?;
     // Assets not uploaded yet (release being published right now): try again later
     let Some(exe) = rel.assets.iter().find(|a| a.name == ASSET) else { return Ok(None) };
+    validate_github_url(&exe.browser_download_url)?;
     let sha256 = match exe.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
         Some(h) => h.to_string(),
         None => {
             let side = format!("{ASSET}.sha256");
             let a = rel.assets.iter().find(|a| a.name == side).ok_or_else(|| tr("发布缺少校验文件").to_string())?;
-            let text = c.GetStringAsync(&uri(&a.browser_download_url)?).and_then(|op| op.join()).map_err(err)?;
+            validate_github_url(&a.browser_download_url)?;
+            let s_op = c.GetStringAsync(&uri(&a.browser_download_url)?).map_err(err)?;
+            let text = wait_async(s_op, 30, |o| o.join(), |o| { let _ = o.Cancel(); })?;
             text.to_string().split_whitespace().next().unwrap_or("").to_string()
         }
     };
-    if sha256.len() != 64 {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(tr("发布缺少校验文件").into());
     }
     Ok(Some(Release {
@@ -229,31 +297,66 @@ fn fetch_latest() -> Result<Option<Release>, String> {
 }
 
 fn install(r: &Release) -> Result<PathBuf, String> {
+    const MAX_UPDATE_BYTES: u32 = 200 * 1024 * 1024;
+    validate_github_url(&r.url)?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let c = client().map_err(err)?;
-    let buf = c.GetBufferAsync(&uri(&r.url)?).and_then(|op| op.join()).map_err(err)?;
-    if !sha256_hex(&buf).map_err(err)?.eq_ignore_ascii_case(&r.sha256) {
+    let op = c.GetBufferAsync(&uri(&r.url)?).map_err(err)?;
+    let downloaded = wait_async(
+        op,
+        180,
+        |o| {
+            let buf = o.join()?;
+            let len = buf.Length()?;
+            if len == 0 || len > MAX_UPDATE_BYTES {
+                return Ok(None);
+            }
+            let sha = sha256_hex(&buf)?;
+            let mut arr = windows::core::Array::<u8>::new();
+            CryptographicBuffer::CopyToByteArray(&buf, &mut arr)?;
+            Ok(Some((arr.to_vec(), sha)))
+        },
+        |o| { let _ = o.Cancel(); },
+    )?;
+    let Some((bytes, sha)) = downloaded else {
         return Err(tr("下载的文件校验失败").into());
-    }
-    let mut bytes = windows::core::Array::<u8>::new();
-    CryptographicBuffer::CopyToByteArray(&buf, &mut bytes).map_err(err)?;
-    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+    };
+    if !sha.eq_ignore_ascii_case(&r.sha256) || bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err(tr("下载的文件校验失败").into());
     }
 
     let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| ASSET.into());
     let dir = exe.parent().ok_or_else(|| tr("找不到程序所在目录").to_string())?;
-    let new = dir.join(format!("{name}.new"));
-    let old = dir.join(format!("{name}.{}.old", std::process::id()));
+    let pid = std::process::id();
+    let new = dir.join(format!("{name}.{pid}.new"));
+    let old = dir.join(format!("{name}.{pid}.old"));
     std::fs::write(&new, &bytes[..]).map_err(|e| trf("无法写入程序目录（{}），请手动下载新版本", &[&e]))?;
     if let Err(e) = std::fs::rename(&exe, &old) {
         let _ = std::fs::remove_file(&new);
         return Err(trf("无法替换程序文件：{}", &[&e]));
     }
-    if let Err(e) = std::fs::rename(&new, &exe) {
-        let _ = std::fs::rename(&old, &exe);
+    let mut swap_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&new, &exe) {
+            Ok(()) => {
+                swap_err = None;
+                break;
+            }
+            Err(e) => {
+                swap_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    if let Some(e) = swap_err {
+        let rb = std::fs::rename(&old, &exe);
         let _ = std::fs::remove_file(&new);
-        return Err(trf("无法替换程序文件：{}", &[&e]));
+        return match rb {
+            Ok(()) => Err(trf("无法替换程序文件：{}", &[&e])),
+            Err(rbe) => Err(trf("无法恢复原程序文件（备份位于 {}）：{}", &[&old.display(), &rbe])),
+        };
     }
     Ok(exe)
 }
@@ -289,14 +392,19 @@ fn sha256_hex(buf: &IBuffer) -> windows::core::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_version;
+    use super::{parse_version, validate_github_url};
 
     #[test]
     fn versions() {
-        assert_eq!(parse_version("v1.2.3"), [1, 2, 3]);
-        assert_eq!(parse_version("1.10"), [1, 10, 0]);
-        assert_eq!(parse_version("v2.0.0-beta.1"), [2, 0, 0]);
+        assert_eq!(parse_version("v1.2.3"), (vec![1, 2, 3], true));
+        assert_eq!(parse_version("1.10"), parse_version("1.10.0"));
+        assert!(parse_version("v1.0.5.1") > parse_version("1.0.5"));
+        assert!(parse_version("v2.0.0") > parse_version("v2.0.0-beta.1"));
         assert!(parse_version("v1.0.10") > parse_version("1.0.9"));
+        assert!(validate_github_url("https://github.com/oxygen-26/PDFTextExport/releases").is_ok());
+        assert!(validate_github_url("https://objects.githubusercontent.com/a/b").is_ok());
+        assert!(validate_github_url("http://github.com/a/b").is_err());
+        assert!(validate_github_url("https://evil.example.com/a").is_err());
     }
 
     /// Hits the real GitHub API: `cargo test live_check -- --ignored --nocapture`

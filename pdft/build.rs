@@ -144,6 +144,9 @@ fn main() {
         res.set("LegalCopyright", "Copyright (c) 2026 oxygen-26. MIT License.");
         res.set_language(0x0804);
         if let Err(e) = res.compile() {
+            if env::var("PROFILE").as_deref() == Ok("release") {
+                panic!("图标资源编译失败: {e}");
+            }
             println!("cargo:warning=图标资源编译失败: {e}");
         }
     }

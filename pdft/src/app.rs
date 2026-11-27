@@ -198,16 +198,21 @@ pub struct App {
     word_heights_width: f32,
     word_edit_heights: Vec<f32>,
     word_edit_heights_width: f32,
+    word_table_heights: HashMap<usize, Vec<f32>>,
+    word_prev_table_heights: HashMap<usize, Vec<f32>>,
+    word_doc_gen: u64,
     word_mode: WordMode,
     word_focus: Option<WordFocus>,
     word_cursor_char: usize,
     word_focus_req: Option<(WordFocus, Option<usize>)>,
     mappings: Vec<Mapping>,
+    old_cache_key: (u64, u64, usize, Vec<(FillKind, String)>),
+    old_cache_vals: Vec<Option<String>>,
     active: Option<usize>,
     tab: CenterTab,
 
     toasts: Vec<Toast>,
-    password: Option<(PathBuf, String, bool)>,
+    password: Option<(PathBuf, String, bool, bool)>,
     report: Option<Report>,
     pending_rules: bool,
     updater: crate::update::Updater,
@@ -293,17 +298,43 @@ fn first_word_focus(t: &Target) -> Option<(WordFocus, Option<usize>)> {
 }
 
 fn first_word_focus_in_doc(doc: &WordDoc) -> Option<(WordFocus, Option<usize>)> {
+    let mut tcount = 0usize;
     for (bi, b) in doc.blocks.iter().enumerate() {
         match b {
             Block::Para { .. } => return Some((WordFocus::Para(bi), Some(0))),
             Block::Table(rows) => {
+                tcount += 1;
                 if !rows.is_empty() && !rows[0].is_empty() {
-                    return Some((WordFocus::Cell { block: bi, t: 1, r: 1, c: 1 }, Some(0)));
+                    return Some((WordFocus::Cell { block: bi, t: tcount, r: 1, c: 1 }, Some(0)));
                 }
             }
         }
     }
     None
+}
+
+fn clamp_word_cursor(doc: &WordDoc, focus: Option<WordFocus>, cursor_char: &mut usize) {
+    let max_len = match focus {
+        Some(WordFocus::Para(bi)) => match doc.blocks.get(bi) {
+            Some(Block::Para { text, .. }) => text.chars().count(),
+            _ => 0,
+        },
+        Some(WordFocus::Cell { block, r, c, .. }) => match doc.blocks.get(block) {
+            Some(Block::Table(rows)) => rows
+                .get(r.saturating_sub(1))
+                .and_then(|row| row.get(c.saturating_sub(1)))
+                .map(|s| s.chars().count())
+                .unwrap_or(0),
+            _ => 0,
+        },
+        None => 0,
+    };
+    *cursor_char = (*cursor_char).min(max_len);
+}
+
+fn visible_word_blocks(doc: &WordDoc) -> Vec<usize> {
+    let orig = doc.orig_block_count();
+    (0..orig.min(800)).chain(orig..doc.blocks.len()).collect()
 }
 
 fn focus_in_block(focus: WordFocus, bi: usize) -> bool {
@@ -823,11 +854,16 @@ impl App {
             word_heights_width: 0.0,
             word_edit_heights: vec![],
             word_edit_heights_width: 0.0,
+            word_table_heights: HashMap::new(),
+            word_prev_table_heights: HashMap::new(),
+            word_doc_gen: 0,
             word_mode: WordMode::Split,
             word_focus: None,
             word_cursor_char: 0,
             word_focus_req: None,
             mappings: vec![],
+            old_cache_key: (0, 0, 0, vec![]),
+            old_cache_vals: vec![],
             active: None,
             tab: CenterTab::Pdf,
             toasts: vec![],
@@ -910,6 +946,10 @@ impl App {
         }
         self.word_heights.clear();
         self.word_edit_heights.clear();
+        self.word_table_heights.clear();
+        self.word_prev_table_heights.clear();
+        self.word_doc_gen = self.word_doc_gen.wrapping_add(1);
+        self.old_cache_vals.clear();
         self.word_focus = None;
         self.word_cursor_char = 0;
         self.word_focus_req = first_word_focus(&t);
@@ -951,7 +991,7 @@ impl App {
                 }
                 Evt::NeedPassword { path, wrong } => {
                     self.processing = false;
-                    self.password = Some((path, String::new(), wrong));
+                    self.password = Some((path, String::new(), wrong, true));
                 }
                 Evt::Page { doc_id, page, lines, ocr_lang, note } => {
                     if doc_id != self.doc_id {
@@ -985,7 +1025,13 @@ impl App {
                     self.textures.insert(page, (width, tex));
                     // Keep only the visible page and its neighbours to limit VRAM
                     self.textures.retain(|p, _| p.abs_diff(cur) <= 1);
-                }                Evt::Finished { doc_id } => {
+                }
+                Evt::RenderFailed { doc_id, page, width } => {
+                    if doc_id == self.doc_id && self.pending_render.get(&page) == Some(&width) {
+                        self.pending_render.remove(&page);
+                    }
+                }
+                Evt::Finished { doc_id } => {
                     if doc_id == self.doc_id {
                         self.processing = false;
                         if self.pending_rules {
@@ -1041,6 +1087,7 @@ impl App {
         if unchanged {
             return;
         }
+        self.anchor = None;
         let key = FilterKey {
             q: self.filter.clone(),
             regex: self.filter_regex,
@@ -1410,10 +1457,11 @@ impl App {
             );
             holes.push(Rect::from_x_y_ranges(tabs_left..=ui.cursor().left(), bar.y_range()));
             if self.processing {
-                ui.add_space(10.0);
+                let bar_w = if ui.available_width() < 620.0 { 52.0 } else { 84.0 };
+                ui.add_space(6.0);
                 let done = self.pages.iter().filter(|p| p.done).count();
                 let total = self.pages.len().max(1);
-                ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(90.0).desired_height(4.0).fill(p.accent).corner_radius(2));
+                ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(bar_w).desired_height(4.0).fill(p.accent).corner_radius(2));
                 ui.label(RichText::new(format!("{done}/{total}")).small().color(p.muted));
             }
 
@@ -1714,6 +1762,7 @@ impl App {
         });
         if let Some(i) = goto {
             self.current = i;
+            self.compute_hits();
             self.tab = CenterTab::Pdf;
         }
     }
@@ -2020,7 +2069,22 @@ impl App {
         let excel = self.target.as_ref().map(|t| t.is_excel());
         let mut remove = None;
         let mut take_value = None;
-        let olds: Vec<Option<String>> = self.mappings.iter().map(|m| self.old_value(m)).collect();
+        let (edit_rev, excel_sheet) = match &self.target {
+            Some(Target::Word { doc, .. }) => (doc.edit_rev(), 0),
+            Some(Target::Excel { sheet, .. }) => (0, *sheet),
+            None => (0, 0),
+        };
+        let key_targets: Vec<(FillKind, String)> = self.mappings.iter().map(|m| (m.kind, m.target.clone())).collect();
+        let cache_hit = self.old_cache_vals.len() == self.mappings.len()
+            && self.old_cache_key.0 == self.word_doc_gen
+            && self.old_cache_key.1 == edit_rev
+            && self.old_cache_key.2 == excel_sheet
+            && self.old_cache_key.3 == key_targets;
+        if !cache_hit {
+            self.old_cache_vals = self.mappings.iter().map(|m| self.old_value(m)).collect();
+            self.old_cache_key = (self.word_doc_gen, edit_rev, excel_sheet, key_targets);
+        }
+        let olds = &self.old_cache_vals;
         // The joined selection is only built when a tooltip or click needs it (not every frame)
         let has_sel = !self.selected.is_empty();
         let mut tip_resp: Option<egui::Response> = None;
@@ -2175,16 +2239,22 @@ impl App {
                 icons::toggle(ui, Icon::TextBox, &mut self.prefs.show_boxes, tr("文字框"));
                 ui.add_space(6.0);
                 let ps = &self.pages[self.current];
+                let note = ps.note.clone();
+                let mut right_w = 72.0;
+                if note.is_some() {
+                    right_w += 22.0;
+                }
+                let badge_max_w = (ui.available_width() - right_w).max(36.0);
                 if ps.done {
                     match &ps.ocr_lang {
-                        Some(l) => badge(ui, &format!("OCR · {l}"), p.muted),
-                        None if ps.lines.is_empty() => badge(ui, tr("无文字"), p.muted),
-                        None => badge(ui, tr("原生文字"), p.muted),
+                        Some(l) => badge_max(ui, &format!("OCR · {l}"), p.muted, badge_max_w),
+                        None if ps.lines.is_empty() => badge_max(ui, tr("无文字"), p.muted, badge_max_w),
+                        None => badge_max(ui, tr("原生文字"), p.muted, badge_max_w),
                     };
                 } else {
                     spinner(ui, p.muted);
                 }
-                if let Some(note) = &ps.note {
+                if let Some(note) = &note {
                     ui.add_space(4.0);
                     icons::show(ui, Icon::Alert, 16.0, p.warn).on_hover_text(note);
                 }
@@ -2202,10 +2272,12 @@ impl App {
 
         // Render size
         let avail = ui.available_size();
+        let avail_x = avail.x.max(44.0);
+        let avail_y = avail.y.max(20.0);
         let (pw, ph) = self.pages[self.current].size;
         let aspect = if pw > 0.0 { ph / pw } else { 1.414 };
-        let fit_w = (avail.x - 24.0).min((avail.y - 16.0) / aspect * 1.0_f32.max(avail.x / avail.y / 1.6)).max(200.0);
-        let fit_w = fit_w.min(avail.x - 24.0);
+        let fit_w = (avail_x - 24.0).min((avail_y - 16.0) / aspect * 1.0_f32.max(avail_x / avail_y / 1.6)).max(200.0);
+        let fit_w = fit_w.min(avail_x - 24.0).max(20.0);
         let disp_w = fit_w * self.zoom;
         let disp = egui::vec2(disp_w, disp_w * aspect);
         let ppp = ctx.pixels_per_point();
@@ -2528,7 +2600,7 @@ impl App {
                 let mapping_values: Vec<String> = self.mappings.iter().map(|m| m.value.clone()).collect();
 
                 toolbar.show(ui, |ui| {
-                    let single_row_actions = ui.available_width() >= 620.0;
+                    let single_row_actions = ui.available_width() >= 780.0;
                     ui.horizontal(|ui| {
                         let prev_mode = self.word_mode;
                         segmented(
@@ -2607,7 +2679,7 @@ impl App {
                                 });
                             });
                         } else {
-                            let half_h = ((avail.y - 8.0) * 0.5).max(160.0);
+                            let half_h = ((avail.y - 8.0) * 0.5).max(40.0);
                             ui.allocate_ui_with_layout(egui::vec2(avail.x, half_h), Layout::top_down(Align::Min), |ui| {
                                 self.word_editor_pane(ui, doc, &table_map, true);
                             });
@@ -2668,12 +2740,16 @@ impl App {
             badge(ui, tr("已修改"), p.warn);
             if icons::button(ui, Icon::Refresh, tr("还原编辑")).clicked() {
                 doc.revert_edits();
+                self.word_doc_gen = self.word_doc_gen.wrapping_add(1);
                 self.word_heights.clear();
                 self.word_edit_heights.clear();
+                self.word_table_heights.clear();
+                self.word_prev_table_heights.clear();
                 if matches!(self.word_focus, Some(WordFocus::Para(bi)) if bi >= doc.orig_block_count()) {
                     self.word_focus = None;
                     self.word_cursor_char = 0;
                 }
+                clamp_word_cursor(doc, self.word_focus, &mut self.word_cursor_char);
                 if self.word_focus.is_none() {
                     self.word_focus_req = first_word_focus_in_doc(doc);
                 }
@@ -2725,33 +2801,38 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordedit").show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(h_pad, 18)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let shown = doc.blocks.len().min(800);
+                    let vis_blocks = visible_word_blocks(doc);
                     let width = ui.available_width();
-                    if self.word_edit_heights.len() != shown || (self.word_edit_heights_width - width).abs() > 0.5 {
-                        self.word_edit_heights = vec![0.0; shown];
+                    if self.word_edit_heights.len() != vis_blocks.len() || (self.word_edit_heights_width - width).abs() > 0.5 {
+                        self.word_edit_heights = vec![0.0; vis_blocks.len()];
                         self.word_edit_heights_width = width;
+                        self.word_table_heights.clear();
                     }
                     let orig_count = doc.orig_block_count();
                     let clip = ui.clip_rect();
                     let mut tcount = 0usize;
                     let mut remove_para: Option<usize> = None;
-                    for bi in 0..shown {
+                    for (vi, &bi) in vis_blocks.iter().enumerate() {
                         if matches!(doc.blocks[bi], Block::Table(_)) {
                             tcount += 1;
                         }
                         let force_show = self.word_focus_req.as_ref().is_some_and(|(f, _)| focus_in_block(*f, bi))
                             || self.word_focus.as_ref().is_some_and(|f| focus_in_block(*f, bi));
                         let top = ui.cursor().top();
-                        let known = self.word_edit_heights[bi];
+                        let known = self.word_edit_heights[vi];
                         if !force_show && known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
                             ui.add_space(known);
                             continue;
                         }
-                        match doc.blocks[bi].clone() {
-                            Block::Para { mut text, style } => {
+                        let bid = doc.block_id(bi);
+                        let mut para_edit: Option<String> = None;
+                        let mut cell_edits: Vec<(usize, usize, String)> = Vec::new();
+                        match &doc.blocks[bi] {
+                            Block::Para { text, style } => {
+                                let mut buf = text.clone();
                                 let this_focus = WordFocus::Para(bi);
-                                let edit_id = ui.make_persistent_id(("word_para_edit", bi));
-                                let requested = apply_word_focus_req(&ctx, &mut self.word_focus_req, this_focus, edit_id, &text);
+                                let edit_id = ui.make_persistent_id(("word_para_edit", self.word_doc_gen, bid));
+                                let requested = apply_word_focus_req(&ctx, &mut self.word_focus_req, this_focus, edit_id, &buf);
                                 let has_focus = ctx.memory(|m| m.has_focus(edit_id));
                                 let is_last_focus = self.word_focus == Some(this_focus);
                                 let is_added = bi >= orig_count;
@@ -2781,12 +2862,11 @@ impl App {
                                     .show(ui, |ui| {
                                         let row_w = ui.available_width();
                                         let edit_w = if is_added { (row_w - 26.0).max(40.0) } else { row_w };
-                                        let show_edit = |ui: &mut egui::Ui, w: f32| {
-                                            let show_hint = text.is_empty() && (is_added || has_focus);
-                                            let mut te = egui::TextEdit::multiline(&mut text)
+                                        let mut show_edit = |ui: &mut egui::Ui, w: f32| {
+                                            let show_hint = buf.is_empty() && (is_added || has_focus);
+                                            let mut te = egui::TextEdit::multiline(&mut buf)
                                                 .id(edit_id)
-                                                .frame(egui::Frame::NONE)
-                                                .margin(egui::Margin::symmetric(2, 1))
+                                                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 1)))
                                                 .desired_rows(1)
                                                 .desired_width(w)
                                                 .font(FontId::proportional(font_size))
@@ -2797,7 +2877,7 @@ impl App {
                                             }
                                             let out = te.show(ui);
                                             if out.response.response.changed() {
-                                                doc.edit_para(bi, text);
+                                                para_edit = Some(buf.clone());
                                             }
                                             if out.response.response.has_focus() || requested {
                                                 self.word_focus = Some(this_focus);
@@ -2830,8 +2910,20 @@ impl App {
                                 ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
                                 let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
                                 let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(80.0, 240.0);
-                                egui::ScrollArea::horizontal().id_salt(("wt_ed_scroll", bi)).show(ui, |ui| {
+                                let row_heights = self.word_table_heights.entry(bi).or_default();
+                                if row_heights.len() != rows.len() {
+                                    *row_heights = vec![0.0; rows.len()];
+                                }
+                                egui::ScrollArea::horizontal().id_salt(("wt_ed_scroll", self.word_doc_gen, bid)).show(ui, |ui| {
                                     for (ri, row) in rows.iter().enumerate() {
+                                        let row_top_cur = ui.cursor().top();
+                                        let force_row = self.word_focus_req.as_ref().is_some_and(|(f, _)| matches!(f, WordFocus::Cell { block, r, .. } if *block == bi && *r == ri + 1))
+                                            || self.word_focus.as_ref().is_some_and(|f| matches!(f, WordFocus::Cell { block, r, .. } if *block == bi && *r == ri + 1));
+                                        let known_rh = row_heights[ri];
+                                        if !force_row && ((known_rh > 0.0 && (row_top_cur > clip.bottom() || row_top_cur + known_rh < clip.top())) || (known_rh == 0.0 && row_top_cur > clip.bottom() + 40.0)) {
+                                            ui.allocate_exact_size(egui::vec2(cw * ncols as f32, if known_rh > 0.0 { known_rh } else { 28.0 }), Sense::hover());
+                                            continue;
+                                        }
                                         let bg_idx = ui.painter().add(egui::Shape::Noop);
                                         let mut cell_info = Vec::with_capacity(row.len());
                                         let row_resp = ui.horizontal(|ui| {
@@ -2839,7 +2931,7 @@ impl App {
                                             for (ci, cell) in row.iter().enumerate() {
                                                 let key = (tcount, ri + 1, ci + 1);
                                                 let this_focus = WordFocus::Cell { block: bi, t: key.0, r: key.1, c: key.2 };
-                                                let edit_id = ui.make_persistent_id(("word_cell_edit", bi, ri, ci));
+                                                let edit_id = ui.make_persistent_id(("word_cell_edit", self.word_doc_gen, bid, ri, ci));
                                                 let mut buf = cell.clone();
                                                 let requested = apply_word_focus_req(&ctx, &mut self.word_focus_req, this_focus, edit_id, &buf);
                                                 let has_focus = ctx.memory(|m| m.has_focus(edit_id));
@@ -2850,15 +2942,14 @@ impl App {
                                                     ui.set_max_width(cw);
                                                     let te = egui::TextEdit::multiline(&mut buf)
                                                         .id(edit_id)
-                                                        .frame(egui::Frame::NONE)
-                                                        .margin(egui::Margin::symmetric(6, 5))
+                                                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(6, 5)))
                                                         .desired_rows(1)
-                                                        .desired_width((cw - 12.0).max(20.0))
+                                                        .desired_width(cw)
                                                         .font(FontId::proportional(12.5))
                                                         .text_color(if is_mapped { p.accent } else { ui.visuals().text_color() });
                                                     let out = te.show(ui);
                                                     if out.response.response.changed() {
-                                                        doc.edit_cell(bi, key.0, key.1, key.2, buf);
+                                                        cell_edits.push((key.1, key.2, buf));
                                                     }
                                                     if out.response.response.has_focus() || requested {
                                                         self.word_focus = Some(this_focus);
@@ -2875,6 +2966,7 @@ impl App {
                                             }
                                         });
                                         let row_h = row_resp.response.rect.height().max(28.0);
+                                        row_heights[ri] = row_h;
                                         let row_top = row_resp.response.rect.top();
                                         let mut bg_shapes = Vec::new();
                                         let mut focus_rect: Option<(Rect, Stroke)> = None;
@@ -2908,7 +3000,13 @@ impl App {
                                 ui.add_space(6.0);
                             }
                         }
-                        self.word_edit_heights[bi] = ui.cursor().top() - top;
+                        if let Some(new_text) = para_edit {
+                            doc.edit_para(bi, new_text);
+                        }
+                        for (r, c, val) in cell_edits {
+                            doc.edit_cell(bi, tcount, r, c, val);
+                        }
+                        self.word_edit_heights[vi] = ui.cursor().top() - top;
                     }
                     if let Some(bi) = remove_para
                         && doc.remove_added_para(bi)
@@ -2921,8 +3019,9 @@ impl App {
                             Some(WordFocus::Cell { block, t, r, c }) if block > bi => Some(WordFocus::Cell { block: block - 1, t, r, c }),
                             other => other,
                         };
+                        clamp_word_cursor(doc, self.word_focus, &mut self.word_cursor_char);
                     }
-                    if doc.blocks.len() > 800 {
+                    if doc.orig_block_count() > 800 {
                         ui.label(RichText::new(tr("……（仅编辑前 800 段）")).color(p.muted));
                     }
                     ui.add_space(6.0);
@@ -2970,25 +3069,26 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordprev").show(ui, |ui| {
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(h_pad, 18)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let shown = doc.blocks.len().min(800);
+                    let vis_blocks = visible_word_blocks(doc);
                     let width = ui.available_width();
-                    if self.word_heights.len() != shown || (self.word_heights_width - width).abs() > 0.5 {
-                        self.word_heights = vec![0.0; shown];
+                    if self.word_heights.len() != vis_blocks.len() || (self.word_heights_width - width).abs() > 0.5 {
+                        self.word_heights = vec![0.0; vis_blocks.len()];
                         self.word_heights_width = width;
+                        self.word_prev_table_heights.clear();
                     }
                     let clip = ui.clip_rect();
                     let mut tcount = 0usize;
-                    for (bi, block) in doc.blocks.iter().take(shown).enumerate() {
-                        if matches!(block, Block::Table(_)) {
+                    for (vi, &bi) in vis_blocks.iter().enumerate() {
+                        if matches!(doc.blocks[bi], Block::Table(_)) {
                             tcount += 1;
                         }
                         let top = ui.cursor().top();
-                        let known = self.word_heights[bi];
+                        let known = self.word_heights[vi];
                         if known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
                             ui.add_space(known);
                             continue;
                         }
-                        match block {
+                        match &doc.blocks[bi] {
                             Block::Para { text, style } => {
                                 let (job, ph_spans, empty) = build_preview_job(
                                     text,
@@ -3051,8 +3151,20 @@ impl App {
                                 ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
                                 let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
                                 let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(70.0, 220.0);
+                                let row_heights = self.word_prev_table_heights.entry(bi).or_default();
+                                if row_heights.len() != rows.len() {
+                                    *row_heights = vec![0.0; rows.len()];
+                                }
                                 egui::ScrollArea::horizontal().id_salt(("wt_prev_scroll", bi)).show(ui, |ui| {
                                     for (ri, row) in rows.iter().enumerate() {
+                                        let row_top_cur = ui.cursor().top();
+                                        let known_rh = row_heights[ri];
+                                        if (known_rh > 0.0 && (row_top_cur > clip.bottom() || row_top_cur + known_rh < clip.top()))
+                                            || (known_rh == 0.0 && row_top_cur > clip.bottom() + 40.0)
+                                        {
+                                            ui.allocate_exact_size(egui::vec2(cw * ncols as f32, if known_rh > 0.0 { known_rh } else { 28.0 }), Sense::hover());
+                                            continue;
+                                        }
                                         let mut row_galleys = Vec::with_capacity(row.len());
                                         let mut row_h = 28.0_f32;
                                         for (ci, cell) in row.iter().enumerate() {
@@ -3084,6 +3196,7 @@ impl App {
                                             row_h = row_h.max(g.size().y + 10.0);
                                             row_galleys.push((key, mapped, cell, g));
                                         }
+                                        row_heights[ri] = row_h;
                                         let (row_rect, _) = ui.allocate_exact_size(egui::vec2(cw * ncols as f32, row_h), Sense::hover());
                                         if !ui.is_rect_visible(row_rect) {
                                             continue;
@@ -3118,9 +3231,9 @@ impl App {
                                 ui.add_space(6.0);
                             }
                         }
-                        self.word_heights[bi] = ui.cursor().top() - top;
+                        self.word_heights[vi] = ui.cursor().top() - top;
                     }
-                    if doc.blocks.len() > 800 {
+                    if doc.orig_block_count() > 800 {
                         ui.label(RichText::new(tr("……（仅预览前 800 段）")).color(p.muted));
                     }
                     if !appends.is_empty() {
@@ -3195,10 +3308,10 @@ impl App {
             }
         }
         // Password
-        if let Some((path, mut pw, wrong)) = self.password.take() {
+        if let Some((path, mut pw, wrong, mut focus_once)) = self.password.take() {
             let mut submit = false;
             let mut cancel = false;
-            egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::unique("pw")).show(ctx, |ui| {
                 ui.set_width(360.0);
                 ui.heading(tr("需要密码"));
                 ui.label(RichText::new(file_name(&path)).color(p.muted));
@@ -3207,7 +3320,10 @@ impl App {
                 }
                 ui.add_space(6.0);
                 let r = ui.add(singleline_edit(&mut pw).password(true).hint_text(tr("输入 PDF 打开密码")).desired_width(f32::INFINITY));
-                r.request_focus();
+                if focus_once {
+                    r.request_focus();
+                    focus_once = false;
+                }
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
                 }
@@ -3223,15 +3339,15 @@ impl App {
             });
             if submit {
                 self.open_pdf(path, Some(pw));
-            } else if !cancel {
-                self.password = Some((path, pw, wrong));
+            } else if !cancel && !modal.should_close() {
+                self.password = Some((path, pw, wrong, focus_once));
             }
         }
         // Result report
         if let Some(rep) = &self.report {
             let mut close = false;
             let out = rep.out.clone();
-            egui::Modal::new(egui::Id::unique("report")).show(ctx, |ui| {
+            let modal = egui::Modal::new(egui::Id::unique("report")).show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.heading(&rep.title);
                 ui.add_space(6.0);
@@ -3267,7 +3383,7 @@ impl App {
                     }
                 });
             });
-            if close {
+            if close || modal.should_close() {
                 self.report = None;
             }
         }
@@ -3348,7 +3464,13 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input()
+            || ctx.any_popup_open()
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+            || self.password.is_some()
+            || self.report.is_some()
+            || self.updater.dialog
+        {
             return;
         }
         let (copy, select_all, open, next, prev, esc) = ctx.input(|i| {
@@ -3417,6 +3539,7 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(240.0)
             .min_size(120.0)
+            .max_size(420.0)
             .show_separator_line(false)
             .frame(card_frame(&p, m(G, G, H, G)).inner_margin(egui::Margin::symmetric(12, 10)))
             .show(ui, |ui| self.mapping_panel(ui));
@@ -3435,6 +3558,7 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(400.0)
             .min_size(290.0)
+            .max_size(560.0)
             .show_separator_line(false)
             .frame(card_frame(&p, m(H, G, 0, H)))
             .show(ui, |ui| self.text_panel(ui));

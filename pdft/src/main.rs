@@ -20,8 +20,10 @@ static ICON_RGBA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/icon_64.rgba
 /// Memory-map a font file: pages are shared with the OS file cache and only
 /// touched glyph tables become resident, instead of copying ~20 MB per file onto the heap.
 fn map_font(path: &std::path::Path) -> Option<egui::epaint::text::Blob> {
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: system font files are not modified while the app runs.
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ (1): forbid concurrent writers while mapped as &[u8]
+    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).ok()?;
+    // SAFETY: system font files are mapped read-only without write sharing.
     let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     Some(Arc::new(map))
 }

@@ -150,7 +150,12 @@ pub fn parse_cell_ref(s: &str) -> Option<(u32, u32)> {
 pub fn parse_excel_target(s: &str) -> Option<(Option<String>, (u32, u32))> {
     let s = s.trim();
     if let Some(pos) = s.rfind('!') {
-        let sheet = s[..pos].trim().trim_matches('\'').to_string();
+        let raw = s[..pos].trim();
+        let sheet = if raw.len() >= 2 && raw.starts_with('\'') && raw.ends_with('\'') {
+            raw[1..raw.len() - 1].replace("''", "'")
+        } else {
+            raw.to_string()
+        };
         let cell = parse_cell_ref(&s[pos + 1..])?;
         Some((if sheet.is_empty() { None } else { Some(sheet) }, cell))
     } else {
@@ -181,6 +186,7 @@ mod tests {
         assert_eq!(col_letter(28), "AB");
         assert_eq!(parse_cell_ref("ab12"), Some((28, 12)));
         assert_eq!(parse_excel_target("'表 1'!C5"), Some((Some("表 1".into()), (3, 5))));
+        assert_eq!(parse_excel_target("'John''s Data'!C5"), Some((Some("John's Data".into()), (3, 5))));
         assert_eq!(parse_table_target("1，2，3"), Some((1, 2, 3)));
     }
 }

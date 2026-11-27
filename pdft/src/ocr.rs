@@ -228,11 +228,30 @@ fn merge_zh_ja(zh: Vec<TextLine>, ja: Vec<TextLine>) -> Vec<TextLine> {
             out.push(j);
         }
     }
-    out.sort_by(|a, b| {
-        let same_row = (a.rect.y0 - b.rect.y0).abs() < (a.rect.y1 - a.rect.y0).min(b.rect.y1 - b.rect.y0) * 0.5;
-        if same_row { a.rect.x0.total_cmp(&b.rect.x0) } else { a.rect.y0.total_cmp(&b.rect.y0) }
-    });
-    out
+    out.sort_by(|a, b| a.rect.y0.total_cmp(&b.rect.y0).then_with(|| a.rect.x0.total_cmp(&b.rect.x0)));
+    let mut sorted = Vec::with_capacity(out.len());
+    let mut row_start = 0usize;
+    while row_start < out.len() {
+        let mut row_y0 = out[row_start].rect.y0;
+        let mut row_h = (out[row_start].rect.y1 - row_y0).max(0.0);
+        let mut row_end = row_start + 1;
+        while row_end < out.len() {
+            let next = &out[row_end];
+            let next_h = (next.rect.y1 - next.rect.y0).max(0.0);
+            let tol = row_h.min(next_h) * 0.5;
+            if (next.rect.y0 - row_y0).abs() < tol {
+                row_h = row_h.min(next_h);
+                row_y0 = row_y0.min(next.rect.y0);
+                row_end += 1;
+            } else {
+                break;
+            }
+        }
+        out[row_start..row_end].sort_by(|a, b| a.rect.x0.total_cmp(&b.rect.x0));
+        sorted.extend_from_slice(&out[row_start..row_end]);
+        row_start = row_end;
+    }
+    sorted
 }
 
 /// Fix common OCR digit/Latin errors
@@ -278,17 +297,18 @@ pub fn ocr_bgra(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<(Vec<TextLine
         // Start both recognizers before waiting on either: they run concurrently on the WinRT pool
         let ja_op = engine_for(ja_tag).and_then(|e| e.RecognizeAsync(&bmp).ok());
         let zh_op = zh.as_deref().and_then(engine_for).and_then(|e| e.RecognizeAsync(&bmp).ok());
-        let ja_lines = ja_op.and_then(|op| op.join().ok()).map(|r| result_to_lines(&r, w, h)).unwrap_or_default();
+        let ja_lines = ja_op.and_then(|op| op.join().ok()).map(|r| result_to_lines(&r, w, h));
         let zh_lines = zh_op.and_then(|op| op.join().ok()).map(|r| result_to_lines(&r, w, h));
-        match zh_lines {
-            None => return Ok((ja_lines, ja_tag.clone())),
-            Some(zh_lines) if kana_ratio(&ja_lines) > 0.0 => {
+        match (zh_lines, ja_lines) {
+            (None, Some(ja_lines)) => return Ok((ja_lines, ja_tag.clone())),
+            (Some(zh_lines), Some(ja_lines)) if kana_ratio(&ja_lines) > 0.0 => {
                 // Mixed CJK: pick per line (kana lines from Japanese, rest from Chinese)
                 let merged = merge_zh_ja(zh_lines, ja_lines);
                 let tag = format!("{}+{}", zh.as_deref().unwrap_or("zh"), ja_tag);
                 return Ok((merged, tag));
             }
-            Some(zh_lines) => return Ok((zh_lines, zh.clone().unwrap_or_default())),
+            (Some(zh_lines), _) => return Ok((zh_lines, zh.clone().unwrap_or_default())),
+            (None, None) => {}
         }
     }
     if let Some(zh_tag) = &zh {
@@ -304,4 +324,23 @@ pub fn ocr_bgra(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<(Vec<TextLine
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| e.to_string())?;
     let res = engine.RecognizeAsync(&bmp).and_then(|op| op.join()).map_err(|e| e.to_string())?;
     Ok((result_to_lines(&res, w, h), "user".into()))
+}
+
+#[cfg(test)]
+#[test]
+fn merge_staggered_rows_total_order() {
+    let line = |text: &str, x0: f32, y0: f32| TextLine {
+        text: text.into(),
+        rect: NormRect { x0, y0, x1: x0 + 0.1, y1: y0 + 0.1 },
+        source: TextSource::Ocr,
+    };
+    let zh = vec![
+        line("甲", 0.5, 0.10),
+        line("乙", 0.1, 0.14),
+        line("丙", 0.8, 0.18),
+        line("丁", 0.2, 0.40),
+    ];
+    let merged = merge_zh_ja(zh, vec![]);
+    assert_eq!(merged.len(), 4);
+    assert_eq!(merged[3].text, "丁");
 }

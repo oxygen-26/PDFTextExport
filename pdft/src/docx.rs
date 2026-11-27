@@ -6,9 +6,13 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use zip::write::SimpleFileOptions;
 
-static WT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<w:t(\s[^>]*)?>(.*?)</w:t>").unwrap());
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<w:t(?:\s+(?:[^>/]|/[^>])*)?>(.*?)</w:t>|<w:(br|cr)(?:\s+(?:[^>/]|/[^>])*)?(?:/|></w:(?:br|cr)>)|<w:tab(?:\s+(?:[^>/]|/[^>])*)?(?:/|></w:tab>)").unwrap()
+});
 pub static PLACEHOLDER_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{[^{}\n]{1,60}\}\}|\$\{[^{}\n]{1,60}\}|«[^«»\n]{1,60}»|【[^【】\n]{1,40}】").unwrap());
 
@@ -54,6 +58,9 @@ pub struct WordDoc {
     header_footer_parts: Vec<String>,
     orig_blocks: Vec<Block>,
     orig_block_count: usize,
+    block_ids: Vec<u64>,
+    next_block_id: u64,
+    edit_rev: u64,
     edited_paras: BTreeSet<usize>,
     edited_cells: BTreeSet<(usize, usize, usize)>,
     document_xml: String,
@@ -151,7 +158,7 @@ fn element_end(xml: &str, tag: &str, start: usize) -> usize {
         Some(g) => start + g,
         None => return xml.len(),
     };
-    if xml.as_bytes()[gt - 1] == b'/' {
+    if gt > start && xml.as_bytes()[gt - 1] == b'/' {
         return gt + 1;
     }
     let close = format!("</{tag}>");
@@ -165,7 +172,7 @@ fn element_end(xml: &str, tag: &str, start: usize) -> usize {
         match find_open(xml, tag, pos, next_close) {
             Some(o) => {
                 let g = o + xml[o..].find('>').unwrap_or(0);
-                if xml.as_bytes()[g - 1] != b'/' {
+                if g > o && xml.as_bytes()[g - 1] != b'/' {
                     depth += 1;
                 }
                 pos = g + 1;
@@ -181,6 +188,47 @@ fn element_end(xml: &str, tag: &str, start: usize) -> usize {
     }
 }
 
+/// Range of the first direct child `<tag>` inside `from..to` (never matches nested elements)
+fn direct_child_range(xml: &str, tag: &str, from: usize, to: usize) -> Option<(usize, usize)> {
+    let mut pos = from;
+    while pos < to {
+        let rel = xml[pos..to].find('<')?;
+        let s = pos + rel;
+        let rest = &xml[s..to];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map(|e| s + e + 3).unwrap_or(to);
+            continue;
+        }
+        if rest.starts_with("<?") {
+            pos = rest.find("?>").map(|e| s + e + 2).unwrap_or(to);
+            continue;
+        }
+        if rest.starts_with("</") {
+            return None;
+        }
+        let name_end = rest[1..]
+            .find(|c: char| matches!(c, ' ' | '>' | '/' | '\t' | '\r' | '\n'))
+            .map(|i| 1 + i)
+            .unwrap_or(rest.len());
+        let child_tag = &rest[1..name_end];
+        if child_tag.is_empty() {
+            pos = s + 1;
+            continue;
+        }
+        let e = element_end(xml, child_tag, s).min(to);
+        if child_tag == tag {
+            return Some((s, e));
+        }
+        pos = e;
+    }
+    None
+}
+
+fn direct_child<'a>(xml: &'a str, tag: &str, from: usize, to: usize) -> Option<&'a str> {
+    let (s, e) = direct_child_range(xml, tag, from, to)?;
+    Some(&xml[s..e])
+}
+
 /// Top-level element ranges of a tag within `range`
 fn top_level(xml: &str, tag: &str, from: usize, to: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
@@ -191,6 +239,20 @@ fn top_level(xml: &str, tag: &str, from: usize, to: usize) -> Vec<(usize, usize)
         pos = e;
     }
     out
+}
+
+fn token_text(cap: &regex::Captures<'_>) -> String {
+    if let Some(m) = cap.get(1) {
+        return xml_unescape(m.as_str());
+    }
+    if cap.get(2).is_some() {
+        let full = cap.get(0).map(|m| m.as_str()).unwrap_or("");
+        if matches!(attr_val(full, "w:type"), Some("page" | "column")) {
+            return String::new();
+        }
+        return "\n".to_string();
+    }
+    "\t".to_string()
 }
 
 fn inner_text(xml: &str) -> String {
@@ -207,16 +269,25 @@ fn inner_text(xml: &str) -> String {
 
 fn inner_text_flat(xml: &str) -> String {
     let mut s = String::new();
-    for cap in WT_RE.captures_iter(xml) {
-        s.push_str(&xml_unescape(cap.get(2).map(|m| m.as_str()).unwrap_or("")));
+    for cap in TOKEN_RE.captures_iter(xml) {
+        s.push_str(&token_text(&cap));
     }
     s
 }
 
 fn body_range(xml: &str) -> (usize, usize) {
-    let s = find_open(xml, "w:body", 0, xml.len()).map(|i| i + xml[i..].find('>').unwrap_or(0) + 1).unwrap_or(0);
+    if let Some(bs) = find_open(xml, "w:body", 0, xml.len())
+        && let Some(rel_gt) = xml[bs..].find('>')
+    {
+        let gt = bs + rel_gt;
+        if gt > bs && xml.as_bytes()[gt - 1] == b'/' {
+            return (gt + 1, gt + 1);
+        }
+        let e = xml.rfind("</w:body>").unwrap_or(xml.len()).max(gt + 1);
+        return (gt + 1, e);
+    }
     let e = xml.rfind("</w:body>").unwrap_or(xml.len());
-    (s, e)
+    (0, e)
 }
 
 /// Top-level body blocks (paragraphs and tables)
@@ -295,53 +366,58 @@ fn apply_rpr(rpr: &str, style: &mut ParaStyle) {
     }
 }
 
+fn body_inner_start(xml: &str, start: usize, end: usize) -> usize {
+    xml[start..end].find('>').map(|g| start + g + 1).unwrap_or(start)
+}
+
 pub fn parse_para_style(p_xml: &str) -> ParaStyle {
     let mut style = ParaStyle::default();
-    let p_pr = sub_element(p_xml, "w:pPr", 0, p_xml.len()).unwrap_or("");
+    let inner_start = body_inner_start(p_xml, 0, p_xml.len());
+    let (p_pr, after_ppr) = match direct_child_range(p_xml, "w:pPr", inner_start, p_xml.len()) {
+        Some((s, e)) => (&p_xml[s..e], e),
+        None => ("", inner_start),
+    };
     if !p_pr.is_empty() {
-        if let Some(jc_s) = find_open(p_pr, "w:jc", 0, p_pr.len()) {
-            let jc_e = element_end(p_pr, "w:jc", jc_s).min(p_pr.len());
-            match attr_val(&p_pr[jc_s..jc_e], "w:val") {
+        let ppr_inner = body_inner_start(p_pr, 0, p_pr.len());
+        if let Some(jc) = direct_child(p_pr, "w:jc", ppr_inner, p_pr.len()) {
+            match attr_val(jc, "w:val") {
                 Some("center") => style.align = ParaAlign::Center,
                 Some("right" | "end") => style.align = ParaAlign::Right,
                 _ => {}
             }
         }
-        if let Some(ps_s) = find_open(p_pr, "w:pStyle", 0, p_pr.len()) {
-            let ps_e = element_end(p_pr, "w:pStyle", ps_s).min(p_pr.len());
-            if let Some(v) = attr_val(&p_pr[ps_s..ps_e], "w:val") {
-                match v {
-                    "Title" => {
-                        style.bold = true;
-                        style.font_size.get_or_insert(22.0);
-                    }
-                    "Heading1" | "1" => {
-                        style.bold = true;
-                        style.font_size.get_or_insert(19.0);
-                    }
-                    "Heading2" | "2" => {
-                        style.bold = true;
-                        style.font_size.get_or_insert(16.5);
-                    }
-                    "Heading3" | "3" => {
-                        style.bold = true;
-                        style.font_size.get_or_insert(14.5);
-                    }
-                    _ => {}
+        if let Some(ps) = direct_child(p_pr, "w:pStyle", ppr_inner, p_pr.len())
+            && let Some(v) = attr_val(ps, "w:val")
+        {
+            match v {
+                "Title" => {
+                    style.bold = true;
+                    style.font_size.get_or_insert(22.0);
                 }
+                "Heading1" | "1" => {
+                    style.bold = true;
+                    style.font_size.get_or_insert(19.0);
+                }
+                "Heading2" | "2" => {
+                    style.bold = true;
+                    style.font_size.get_or_insert(16.5);
+                }
+                "Heading3" | "3" => {
+                    style.bold = true;
+                    style.font_size.get_or_insert(14.5);
+                }
+                _ => {}
             }
         }
-        if let Some(rpr) = sub_element(p_pr, "w:rPr", 0, p_pr.len()) {
+        if let Some(rpr) = direct_child(p_pr, "w:rPr", ppr_inner, p_pr.len()) {
             apply_rpr(rpr, &mut style);
         }
     }
-    let after_ppr = find_open(p_xml, "w:pPr", 0, p_xml.len())
-        .map(|s| element_end(p_xml, "w:pPr", s).min(p_xml.len()))
-        .unwrap_or(0);
-    if let Some(r_xml) = sub_element(p_xml, "w:r", after_ppr, p_xml.len())
-        && let Some(rpr) = sub_element(r_xml, "w:rPr", 0, r_xml.len())
-    {
-        apply_rpr(rpr, &mut style);
+    if let Some(r_xml) = direct_child(p_xml, "w:r", after_ppr, p_xml.len()) {
+        let r_inner = body_inner_start(r_xml, 0, r_xml.len());
+        if let Some(rpr) = direct_child(r_xml, "w:rPr", r_inner, r_xml.len()) {
+            apply_rpr(rpr, &mut style);
+        }
     }
     style
 }
@@ -406,6 +482,9 @@ pub fn load(path: &Path) -> Result<WordDoc, String> {
         header_footer_parts,
         orig_blocks,
         orig_block_count,
+        block_ids: (0..orig_block_count as u64).collect(),
+        next_block_id: orig_block_count as u64,
+        edit_rev: 0,
         edited_paras: BTreeSet::new(),
         edited_cells: BTreeSet::new(),
         document_xml,
@@ -416,6 +495,7 @@ pub fn load(path: &Path) -> Result<WordDoc, String> {
 
 impl WordDoc {
     fn refresh_derived(&mut self) {
+        self.edit_rev = self.edit_rev.wrapping_add(1);
         let mut doc_plain = String::new();
         let mut push_seg = |seg: &str| {
             if !doc_plain.is_empty() {
@@ -455,6 +535,14 @@ impl WordDoc {
         self.orig_block_count
     }
 
+    pub fn block_id(&self, bi: usize) -> u64 {
+        self.block_ids.get(bi).copied().unwrap_or(bi as u64)
+    }
+
+    pub fn edit_rev(&self) -> u64 {
+        self.edit_rev
+    }
+
     pub fn is_dirty(&self) -> bool {
         !self.edited_paras.is_empty() || !self.edited_cells.is_empty() || self.blocks.len() > self.orig_block_count
     }
@@ -474,15 +562,19 @@ impl WordDoc {
     }
 
     pub fn edit_cell(&mut self, block_idx: usize, table_idx: usize, r: usize, c: usize, new_text: String) {
+        let (Some(ri), Some(ci)) = (r.checked_sub(1), c.checked_sub(1)) else { return };
+        if table_idx == 0 {
+            return;
+        }
         let Some(Block::Table(rows)) = self.blocks.get_mut(block_idx) else { return };
-        let Some(cell) = rows.get_mut(r.saturating_sub(1)).and_then(|row| row.get_mut(c.saturating_sub(1))) else {
+        let Some(cell) = rows.get_mut(ri).and_then(|row| row.get_mut(ci)) else {
             return;
         };
         *cell = new_text;
         let same = match self.orig_blocks.get(block_idx) {
             Some(Block::Table(orig_rows)) => orig_rows
-                .get(r.saturating_sub(1))
-                .and_then(|row| row.get(c.saturating_sub(1)))
+                .get(ri)
+                .and_then(|row| row.get(ci))
                 .is_some_and(|orig| orig == cell),
             _ => false,
         };
@@ -497,6 +589,8 @@ impl WordDoc {
     pub fn add_para(&mut self) -> usize {
         let idx = self.blocks.len();
         self.blocks.push(Block::Para { text: String::new(), style: ParaStyle::default() });
+        self.block_ids.push(self.next_block_id);
+        self.next_block_id += 1;
         self.refresh_derived();
         idx
     }
@@ -509,12 +603,14 @@ impl WordDoc {
             return false;
         }
         self.blocks.remove(block_idx);
+        self.block_ids.remove(block_idx);
         self.refresh_derived();
         true
     }
 
     pub fn revert_edits(&mut self) {
         self.blocks = self.orig_blocks.clone();
+        self.block_ids = (0..self.orig_block_count as u64).collect();
         self.edited_paras.clear();
         self.edited_cells.clear();
         self.refresh_derived();
@@ -528,12 +624,13 @@ impl WordDoc {
             }
         }
         for &(t, r, c) in &self.edited_cells {
+            let (Some(ri), Some(ci)) = (r.checked_sub(1), c.checked_sub(1)) else { continue };
             let mut k = 0;
             for b in self.blocks.iter().take(self.orig_block_count) {
                 if let Block::Table(rows) = b {
                     k += 1;
                     if k == t
-                        && let Some(val) = rows.get(r - 1).and_then(|row| row.get(c - 1))
+                        && let Some(val) = rows.get(ri).and_then(|row| row.get(ci))
                     {
                         out.cells.push((t, r, c, val.clone()));
                         break;
@@ -560,12 +657,16 @@ impl WordDoc {
         self.plain_parts.iter().map(|p| p.matches(find).count()).sum()
     }
     pub fn table_cell(&self, t: usize, r: usize, c: usize) -> Option<String> {
+        let (ri, ci) = (r.checked_sub(1)?, c.checked_sub(1)?);
+        if t == 0 {
+            return None;
+        }
         let mut k = 0;
         for b in &self.blocks {
             if let Block::Table(rows) = b {
                 k += 1;
                 if k == t {
-                    return rows.get(r - 1)?.get(c - 1).cloned();
+                    return rows.get(ri)?.get(ci).cloned();
                 }
             }
         }
@@ -592,16 +693,20 @@ impl WordDoc {
     }
 }
 
-/// Concatenated w:t text, paragraphs separated by \0 (no cross-paragraph matches)
+fn has_para_boundary(gap: &str) -> bool {
+    gap.contains("</w:p>") || find_open(gap, "w:p", 0, gap.len()).is_some()
+}
+
+/// Concatenated w:t/br/tab text, paragraphs separated by \0 (no cross-paragraph matches)
 fn plain_with_separators(xml: &str) -> String {
     let mut s = String::new();
     let mut last = 0;
-    for cap in WT_RE.captures_iter(xml) {
+    for cap in TOKEN_RE.captures_iter(xml) {
         let m = cap.get(0).unwrap();
-        if xml[last..m.start()].contains("</w:p>") {
+        if !s.is_empty() && has_para_boundary(&xml[last..m.start()]) {
             s.push('\0');
         }
-        s.push_str(&xml_unescape(cap.get(2).map(|m| m.as_str()).unwrap_or("")));
+        s.push_str(&token_text(&cap));
         last = m.end();
     }
     s
@@ -618,18 +723,21 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
         start: usize,
         end: usize,
         text: String,
+        is_wt: bool,
         sep_before: bool,
         modified: bool,
     }
     let mut nodes: Vec<Node> = Vec::new();
     let mut last = 0;
-    for cap in WT_RE.captures_iter(xml) {
+    for cap in TOKEN_RE.captures_iter(xml) {
         let m = cap.get(0).unwrap();
+        let sep_before = !nodes.is_empty() && has_para_boundary(&xml[last..m.start()]);
         nodes.push(Node {
             start: m.start(),
             end: m.end(),
-            text: xml_unescape(cap.get(2).map(|m| m.as_str()).unwrap_or("")),
-            sep_before: xml[last..m.start()].contains("</w:p>"),
+            text: token_text(&cap),
+            is_wt: cap.get(1).is_some(),
+            sep_before,
             modified: false,
         });
         last = m.end();
@@ -680,9 +788,11 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
     for n in &nodes {
         out.push_str(&xml[pos..n.start]);
         if n.modified {
-            out.push_str("<w:t xml:space=\"preserve\">");
-            out.push_str(&run_text_markup(&n.text));
-            out.push_str("</w:t>");
+            if n.is_wt || !n.text.is_empty() {
+                out.push_str("<w:t xml:space=\"preserve\">");
+                out.push_str(&run_text_markup(&n.text));
+                out.push_str("</w:t>");
+            }
         } else {
             out.push_str(&xml[n.start..n.end]);
         }
@@ -692,40 +802,60 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
     (out, count)
 }
 
-fn sub_element<'a>(xml: &'a str, tag: &str, from: usize, to: usize) -> Option<&'a str> {
-    let s = find_open(xml, tag, from, to)?;
-    let e = element_end(xml, tag, s).min(to);
-    Some(&xml[s..e])
+fn run_rpr<'a>(xml: &'a str, p_pr: &'a str, after_ppr: usize, pe: usize) -> &'a str {
+    if let Some((rs, re)) = direct_child_range(xml, "w:r", after_ppr, pe) {
+        let r_inner = body_inner_start(xml, rs, re);
+        if let Some(rpr) = direct_child(xml, "w:rPr", r_inner, re) {
+            return rpr;
+        }
+    }
+    if !p_pr.is_empty() {
+        let ppr_inner = body_inner_start(p_pr, 0, p_pr.len());
+        if let Some(rpr) = direct_child(p_pr, "w:rPr", ppr_inner, p_pr.len()) {
+            return rpr;
+        }
+    }
+    ""
 }
 
 /// Set table cell text (1-based table/row/col), keeping cell/paragraph/font formatting
 pub fn set_table_cell(xml: &str, t: usize, r: usize, c: usize, value: &str) -> Result<String, String> {
+    let ti = t.checked_sub(1).ok_or_else(|| trf("文档中没有第 {} 个表格", &[&t]))?;
+    let ri = r.checked_sub(1).ok_or_else(|| trf("表格 {} 没有第 {} 行", &[&t, &r]))?;
+    let ci = c.checked_sub(1).ok_or_else(|| trf("表格 {} 第 {} 行没有第 {} 列", &[&t, &r, &c]))?;
     let tables: Vec<(usize, usize)> =
         blocks_ranges(xml).into_iter().filter(|b| b.0).map(|b| (b.1, b.2)).collect();
-    let &(ts, te) = tables.get(t - 1).ok_or(trf("文档中没有第 {} 个表格", &[&t]))?;
+    let &(ts, te) = tables.get(ti).ok_or_else(|| trf("文档中没有第 {} 个表格", &[&t]))?;
     let rows = table_cells(xml, ts, te);
-    let row = rows.get(r - 1).ok_or(trf("表格 {} 没有第 {} 行", &[&t, &r]))?;
-    let &(cs, ce) = row.get(c - 1).ok_or(trf("表格 {} 第 {} 行没有第 {} 列", &[&t, &r, &c]))?;
-    let start_tag_end = cs + xml[cs..].find('>').unwrap_or(0) + 1;
-    let tc_pr = sub_element(xml, "w:tcPr", cs, ce).unwrap_or("");
-    let (mut p_pr, mut r_pr) = ("", "");
-    if let Some(ps) = find_open(xml, "w:p", start_tag_end, ce) {
-        let pe = element_end(xml, "w:p", ps).min(ce);
-        p_pr = sub_element(xml, "w:pPr", ps, pe).unwrap_or("");
-        let after_ppr = find_open(xml, "w:pPr", ps, pe)
-            .map(|s| element_end(xml, "w:pPr", s))
-            .unwrap_or(ps + 4);
-        if let Some(rs) = find_open(xml, "w:r", after_ppr, pe) {
-            let re = element_end(xml, "w:r", rs).min(pe);
-            r_pr = sub_element(xml, "w:rPr", rs, re).unwrap_or("");
+    let row = rows.get(ri).ok_or_else(|| trf("表格 {} 没有第 {} 行", &[&t, &r]))?;
+    let &(cs, ce) = row.get(ci).ok_or_else(|| trf("表格 {} 第 {} 行没有第 {} 列", &[&t, &r, &c]))?;
+    let gt = cs + xml[cs..ce].find('>').ok_or_else(|| trf("表格 {} 第 {} 行没有第 {} 列", &[&t, &r, &c]))?;
+    let self_closing = gt > cs && xml.as_bytes()[gt - 1] == b'/';
+    let (open_tag, tc_pr, p_pr, r_pr) = if self_closing {
+        (format!("{}>", xml[cs..gt - 1].trim_end()), "", "", "")
+    } else {
+        let inner_start = gt + 1;
+        let tc_pr = direct_child(xml, "w:tcPr", inner_start, ce).unwrap_or("");
+        let (mut p_pr, mut r_pr) = ("", "");
+        if let Some((ps, pe)) = direct_child_range(xml, "w:p", inner_start, ce) {
+            let p_gt = ps + xml[ps..pe].find('>').unwrap_or(0);
+            let p_sc = p_gt > ps && xml.as_bytes()[p_gt - 1] == b'/';
+            if !p_sc {
+                let p_inner = (p_gt + 1).min(pe);
+                let after_ppr = match direct_child_range(xml, "w:pPr", p_inner, pe) {
+                    Some((s, e)) => {
+                        p_pr = &xml[s..e];
+                        e
+                    }
+                    None => p_inner,
+                };
+                r_pr = run_rpr(xml, p_pr, after_ppr, pe);
+            }
         }
-    }
+        (xml[cs..=gt].to_string(), tc_pr, p_pr, r_pr)
+    };
     let new_cell = format!(
-        "{}{}<w:p>{}<w:r>{}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
-        &xml[cs..start_tag_end],
-        tc_pr,
-        p_pr,
-        r_pr,
+        "{open_tag}{tc_pr}<w:p>{p_pr}<w:r>{r_pr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
         run_text_markup(value)
     );
     Ok(format!("{}{}{}", &xml[..cs], new_cell, &xml[ce..]))
@@ -745,17 +875,12 @@ pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String,
     let (open_tag, p_pr, r_pr) = if self_closing {
         (format!("{}>", xml[ps..gt - 1].trim_end()), "", "")
     } else {
-        let inner_start = gt + 1;
-        let p_pr = sub_element(xml, "w:pPr", inner_start, pe).unwrap_or("");
-        let after_ppr = find_open(xml, "w:pPr", inner_start, pe)
-            .map(|s| element_end(xml, "w:pPr", s).min(pe))
-            .unwrap_or(inner_start);
-        let r_pr = if let Some(rs) = find_open(xml, "w:r", after_ppr, pe) {
-            let re = element_end(xml, "w:r", rs).min(pe);
-            sub_element(xml, "w:rPr", rs, re).unwrap_or("")
-        } else {
-            ""
+        let inner_start = (gt + 1).min(pe);
+        let (p_pr, after_ppr) = match direct_child_range(xml, "w:pPr", inner_start, pe) {
+            Some((s, e)) => (&xml[s..e], e),
+            None => ("", inner_start),
         };
+        let r_pr = run_rpr(xml, p_pr, after_ppr, pe);
         (xml[ps..=gt].to_string(), p_pr, r_pr)
     };
     let new_para = if value.is_empty() {
@@ -770,19 +895,28 @@ pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String,
 }
 
 pub fn append_paragraphs(xml: &str, value: &str) -> String {
-    let (_, be) = body_range(xml);
-    let mut insert_at = be;
-    if let Some(sp) = xml[..be].rfind("<w:sectPr") {
-        let se = element_end(xml, "w:sectPr", sp);
-        if xml[se..be].trim().is_empty() {
-            insert_at = sp;
-        }
-    }
     let mut paras = String::new();
     for line in value.replace("\r\n", "\n").split('\n') {
         paras.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
         paras.push_str(&run_text_markup(line));
         paras.push_str("</w:t></w:r></w:p>");
+    }
+    if let Some(bs) = find_open(xml, "w:body", 0, xml.len())
+        && let Some(rel_gt) = xml[bs..].find('>')
+    {
+        let gt = bs + rel_gt;
+        if gt > bs && xml.as_bytes()[gt - 1] == b'/' {
+            let open_tag = format!("{}>", xml[bs..gt - 1].trim_end());
+            return format!("{}{open_tag}{paras}</w:body>{}", &xml[..bs], &xml[gt + 1..]);
+        }
+    }
+    let (bs, be) = body_range(xml);
+    let mut insert_at = be;
+    if let Some(&(sp, se)) = top_level(xml, "w:sectPr", bs, be).last() {
+        let se = se.min(be);
+        if xml[se..be].trim().is_empty() {
+            insert_at = sp;
+        }
     }
     format!("{}{}{}", &xml[..insert_at], paras, &xml[insert_at..])
 }
@@ -889,17 +1023,25 @@ pub fn fill_with_edits(
             FillKind::ExcelCell => report.push(tr("✘ Excel 映射不能写入 Word").into()),
         }
     }
-    write_zip_with(&mut zip, out_path, &contents)?;
+    write_zip_with(zip, out_path, &contents)?;
     Ok(report)
 }
 
+pub fn temp_path_for(out_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = out_path.file_name().and_then(|s| s.to_str()).unwrap_or("out");
+    let dir = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    dir.join(format!(".{name}.{pid}.{seq}.{suffix}"))
+}
+
 fn write_zip_with(
-    zip: &mut zip::ZipArchive<std::fs::File>,
+    mut zip: zip::ZipArchive<std::fs::File>,
     out_path: &Path,
     replaced: &[(String, String)],
 ) -> Result<(), String> {
-    let tmp = out_path.with_extension("pdft-tmp");
-    {
+    let tmp = temp_path_for(out_path, "pdft-tmp");
+    let write_res = (|| -> Result<(), String> {
         let f = std::fs::File::create(&tmp).map_err(|e| trf("无法写入：{}", &[&e]))?;
         let mut w = zip::ZipWriter::new(f);
         let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -914,18 +1056,43 @@ fn write_zip_with(
             }
         }
         w.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    // Close the source archive before replace_file so overwriting src succeeds on Windows
+    drop(zip);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     replace_file(&tmp, out_path)
 }
 
 pub fn replace_file(tmp: &Path, out_path: &Path) -> Result<(), String> {
-    if out_path.exists() {
-        std::fs::remove_file(out_path).map_err(|e| {
+    let backup = if out_path.exists() {
+        let bak = temp_path_for(out_path, "pdft-bak");
+        if let Err(e) = std::fs::rename(out_path, &bak) {
             let _ = std::fs::remove_file(tmp);
-            trf("无法覆盖目标文件（是否正在被 Word/Excel 打开？）：{}", &[&e])
-        })?;
+            return Err(trf("无法覆盖目标文件（是否正在被 Word/Excel 打开？）：{}", &[&e]));
+        }
+        Some(bak)
+    } else {
+        None
+    };
+    match std::fs::rename(tmp, out_path) {
+        Ok(()) => {
+            if let Some(bak) = backup {
+                let _ = std::fs::remove_file(&bak);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(bak) = backup {
+                let _ = std::fs::rename(&bak, out_path);
+            }
+            let _ = std::fs::remove_file(tmp);
+            Err(trf("保存失败：{}", &[&e]))
+        }
     }
-    std::fs::rename(tmp, out_path).map_err(|e| trf("保存失败：{}", &[&e]))
 }
 
 /// Export text to a new Word document
@@ -954,8 +1121,8 @@ pub fn export_new(path: &Path, lines: &[(usize, &TextLine)]) -> Result<(), Strin
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
     let rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
-    let tmp = path.with_extension("pdft-tmp");
-    {
+    let tmp = temp_path_for(path, "pdft-tmp");
+    let write_res = (|| -> Result<(), String> {
         let f = std::fs::File::create(&tmp).map_err(|e| trf("无法写入：{}", &[&e]))?;
         let mut w = zip::ZipWriter::new(f);
         let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -968,6 +1135,11 @@ pub fn export_new(path: &Path, lines: &[(usize, &TextLine)]) -> Result<(), Strin
             w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
         }
         w.finish().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     replace_file(&tmp, path)
 }
@@ -1086,7 +1258,63 @@ mod tests {
         doc.revert_edits();
         assert!(!doc.is_dirty());
         assert_eq!(doc.placeholders, vec!["{{name}}"]);
+
+        // Save in-place (out_path == src) must succeed without losing src
+        doc.edit_para(0, "In-place {{name}}".into());
+        let edits2 = doc.pending_edits();
+        let rep2 = fill_with_edits(&src, &src, &[], Some(&edits2)).unwrap();
+        assert_eq!(rep2.len(), 1);
+        let reloaded = load(&src).unwrap();
+        assert!(matches!(&reloaded.blocks[0], Block::Para { text, .. } if text == "In-place {{name}}"));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_edge_cases_and_roundtrip() {
+        // Self-closing <w:t .../> must not swallow subsequent runs
+        let sc_wt = r#"<w:p><w:r><w:t xml:space="preserve"/></w:r><w:r><w:t>Hello</w:t></w:r></w:p>"#;
+        assert_eq!(inner_text_flat(sc_wt), "Hello");
+        assert_eq!(plain_with_separators(sc_wt), "Hello");
+        let (rep_sc, n_sc) = replace_text(sc_wt, "Hello", "World");
+        assert_eq!(n_sc, 1);
+        assert!(rep_sc.contains(r#"<w:t xml:space="preserve"/>"#));
+        assert!(rep_sc.contains(r#"<w:t xml:space="preserve">World</w:t>"#));
+
+        // <w:br/> and <w:tab/> round-trip
+        let br_xml = r#"<w:p><w:r><w:t>A</w:t><w:br/><w:t>B</w:t><w:tab/><w:t>C</w:t></w:r></w:p>"#;
+        assert_eq!(inner_text_flat(br_xml), "A\nB\tC");
+        assert_eq!(plain_with_separators(br_xml), "A\nB\tC");
+        let (rep_br, n_br) = replace_text(br_xml, "A\nB", "X");
+        assert_eq!(n_br, 1);
+        assert_eq!(inner_text_flat(&rep_br), "X\tC");
+
+        // Self-closing <w:tc/>, unclosed pPr, and 0 indices
+        let tbl_xml = r#"<w:document><w:body><w:tbl><w:tr><w:tc/><w:tc><w:p><w:pPr><w:jc w:val="center"/></w:pPr></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#;
+        let cell_out = set_table_cell(tbl_xml, 1, 1, 1, "OK").unwrap();
+        assert!(cell_out.contains(r#"<w:tc><w:p><w:r><w:t xml:space="preserve">OK</w:t></w:r></w:p></w:tc>"#));
+        assert!(set_table_cell(tbl_xml, 0, 1, 1, "x").is_err());
+        assert!(set_table_cell(tbl_xml, 1, 0, 1, "x").is_err());
+
+        // Track changes <w:sectPrChange> and self-closing <w:body/>
+        let sect_xml = r#"<w:document><w:body><w:p><w:r><w:t>A</w:t></w:r></w:p><w:sectPr><w:sectPrChange w:id="1"/></w:sectPr></w:body></w:document>"#;
+        let app_sect = append_paragraphs(sect_xml, "Tail");
+        assert!(app_sect.contains("</w:p><w:sectPr><w:sectPrChange"));
+        let sc_body = r#"<w:document><w:body/></w:document>"#;
+        let app_sc = append_paragraphs(sc_body, "First");
+        assert!(app_sc.contains("<w:body><w:p>"));
+        assert!(app_sc.contains("</w:body></w:document>"));
+
+        // Nested <w:p> inside <w:pict> must not leak <w:pPr> to outer <w:p>
+        let nested = r#"<w:p><w:r><w:pict><w:textbox><w:txbxContent><w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Inner</w:t></w:r></w:p></w:txbxContent></w:textbox></w:pict></w:r></w:p>"#;
+        let st = parse_para_style(nested);
+        assert_eq!(st.align, ParaAlign::Left);
+        assert!(!st.bold);
+
+        // <w:pPr><w:rPr> fallback when <w:r> is absent
+        let ppr_rpr = r#"<w:document><w:body><w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:p></w:body></w:document>"#;
+        let out_ppr = set_paragraph(ppr_rpr, 0, "Bold").unwrap();
+        assert!(out_ppr.contains("<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Bold</w:t></w:r>"));
     }
 }
 
