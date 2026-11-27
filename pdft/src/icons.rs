@@ -200,31 +200,26 @@ pub fn show(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> Respons
 
 /// Frameless icon button with a light hover background
 pub fn button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {
-    button_sized(ui, icon, tip, ui.spacing().interact_size.y, 16.0)
+    button_core(ui, None, icon, false, tip, ui.spacing().interact_size.y, 16.0)
+}
+
+/// Frameless icon button with an explicit id and active (selected) highlight
+pub fn button_active(ui: &mut egui::Ui, id: egui::Id, icon: Icon, active: bool, tip: &str) -> Response {
+    button_core(ui, Some(id), icon, active, tip, ui.spacing().interact_size.y, 16.0)
 }
 
 pub fn small_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {
-    button_sized(ui, icon, tip, 22.0, 14.0)
+    button_core(ui, None, icon, false, tip, 22.0, 14.0)
 }
 
 /// Icon toggle: accent tint while on
 pub fn toggle(ui: &mut egui::Ui, icon: Icon, on: &mut bool, tip: &str) -> Response {
-    let box_size = ui.spacing().interact_size.y;
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
-    let v = ui.visuals();
-    let accent = v.hyperlink_color;
-    if *on {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), v.selection.bg_fill);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), v.widgets.hovered.weak_bg_fill);
-    }
-    let color = if *on { accent } else if resp.hovered() { v.strong_text_color() } else { v.text_color() };
-    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, color);
+    let mut resp = button_core(ui, None, icon, *on, tip, ui.spacing().interact_size.y, 16.0);
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
-    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
+    resp
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -280,16 +275,21 @@ pub fn window_button(ui: &mut egui::Ui, kind: WinCtl, tip: &str) -> Response {
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-fn button_sized(ui: &mut egui::Ui, icon: Icon, tip: &str, box_size: f32, icon_size: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+fn button_core(ui: &mut egui::Ui, id: Option<egui::Id>, icon: Icon, active: bool, tip: &str, box_size: f32, icon_size: f32) -> Response {
+    let (auto_id, rect) = ui.allocate_space(Vec2::splat(box_size));
+    let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     let enabled = ui.is_enabled();
     let v = ui.visuals();
-    if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
+    if active {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), v.selection.bg_fill);
+    } else if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
         let fill = if resp.is_pointer_button_down_on() { v.widgets.active.weak_bg_fill } else { v.widgets.hovered.weak_bg_fill };
         ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     }
     let color = if !enabled {
         v.weak_text_color().gamma_multiply(0.5)
+    } else if active {
+        v.hyperlink_color
     } else if resp.hovered() {
         v.strong_text_color()
     } else {

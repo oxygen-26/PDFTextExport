@@ -306,6 +306,23 @@ fn card_frame(p: &Palette, outer: egui::Margin) -> egui::Frame {
 /// Segmented control (pill track, raised selected segment).
 /// `icon_only`: show only the icon, label becomes the tooltip.
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, opts: &[(T, Option<Icon>, &str)], icon_only: bool, dark: bool) -> bool {
+    segmented_inner(ui, id, value, opts, icon_only, false, dark)
+}
+
+/// Full-width segmented control whose segments divide available width evenly.
+fn segmented_fill<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, opts: &[(T, Option<Icon>, &str)], dark: bool) -> bool {
+    segmented_inner(ui, id, value, opts, false, true, dark)
+}
+
+fn segmented_inner<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    id: &str,
+    value: &mut T,
+    opts: &[(T, Option<Icon>, &str)],
+    icon_only: bool,
+    fill: bool,
+    dark: bool,
+) -> bool {
     let p = palette(dark);
     let h = ui.spacing().interact_size.y;
     let inset = 3.0;
@@ -322,18 +339,23 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, op
             }
         })
         .collect();
-    let total = segs.iter().map(|s| s.1).sum::<f32>() + inset * 2.0;
+    let nat_total = segs.iter().map(|s| s.1).sum::<f32>() + inset * 2.0;
+    let total = if fill { ui.available_width().max(nat_total) } else { nat_total };
+    let equal_w = (total - inset * 2.0) / opts.len().max(1) as f32;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, h), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(9), p.track);
     let mut x = rect.left() + inset;
     let mut changed = false;
-    for (k, ((v, ic, label), (g, w))) in opts.iter().zip(segs).enumerate() {
+    for (k, ((v, ic, label), (g, nat_w))) in opts.iter().zip(segs).enumerate() {
+        let w = if fill { equal_w } else { nat_w };
         let r = Rect::from_min_size(egui::pos2(x, rect.top() + inset), egui::vec2(w, h - inset * 2.0));
         let mut resp = ui.interact(r, ui.scope_id().with((id, k)), Sense::click());
         let sel = *value == *v;
         if sel {
             ui.painter().rect_filled(r.translate(egui::vec2(0.0, 0.5)), CornerRadius::same(7), Color32::from_black_alpha(if dark { 60 } else { 18 }));
             ui.painter().rect_filled(r, CornerRadius::same(7), p.seg_on);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, CornerRadius::same(7), p.seg_on.gamma_multiply(if dark { 0.35 } else { 0.5 }));
         }
         let col = if sel {
             ui.visuals().strong_text_color()
@@ -365,6 +387,151 @@ fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, op
         x += w;
     }
     changed
+}
+
+/// Full-width clickable settings row with a capsule toggle switch on the right.
+fn toggle_row(ui: &mut egui::Ui, id: &str, on: &mut bool, label: &str, dark: bool) -> bool {
+    let p = palette(dark);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 2.0)), CornerRadius::same(7), p.hover);
+    }
+    let switch_sz = egui::vec2(34.0, 19.0);
+    let switch_rect = Rect::from_center_size(egui::pos2(rect.right() - switch_sz.x / 2.0, rect.center().y), switch_sz);
+    let text_col = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+    let mut job = LayoutJob::simple_singleline(label.to_string(), FontId::proportional(13.0), text_col);
+    job.wrap = egui::text::TextWrapping { max_width: (rect.width() - switch_sz.x - 12.0).max(40.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, text_col);
+
+    let t = ui.ctx().animate_bool_responsive(ui.scope_id().with(id), *on);
+    let track_col = p.track.lerp_to_gamma(p.accent, t);
+    ui.painter().rect_filled(switch_rect, CornerRadius::same(10), track_col);
+    if t < 0.99 {
+        ui.painter().rect_stroke(switch_rect, CornerRadius::same(10), Stroke::new(1.0, p.border.gamma_multiply(1.0 - t)), StrokeKind::Inside);
+    }
+    let thumb_x = egui::lerp((switch_rect.left() + 9.5)..=(switch_rect.right() - 9.5), t);
+    let thumb_c = egui::pos2(thumb_x, switch_rect.center().y);
+    ui.painter().circle_filled(thumb_c + egui::vec2(0.0, 0.5), 6.5, Color32::from_black_alpha(if dark { 70 } else { 32 }));
+    let thumb_col = if *on || !dark { Color32::WHITE } else { Color32::from_rgb(214, 214, 222) };
+    ui.painter().circle_filled(thumb_c, 6.5, thumb_col);
+
+    if resp.clicked() {
+        *on = !*on;
+        return true;
+    }
+    false
+}
+
+/// Selectable pill chip for wrapped option groups (e.g., OCR languages).
+fn choice_chip(ui: &mut egui::Ui, selected: bool, label: &str, err: bool, dark: bool) -> egui::Response {
+    let p = palette(dark);
+    let text_col = if err {
+        p.err
+    } else if selected {
+        p.accent
+    } else {
+        ui.visuals().text_color()
+    };
+    let max_text_w = (ui.available_width() - 20.0).max(40.0);
+    let mut job = LayoutJob::simple_singleline(label.to_string(), FontId::proportional(12.5), text_col);
+    job.wrap = egui::text::TextWrapping { max_width: max_text_w, max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    let galley = ui.painter().layout_job(job);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 20.0, 26.0), Sense::click());
+    let hot = resp.hovered();
+    let (fill, stroke_col) = if err {
+        (p.err.gamma_multiply(if dark { 0.20 } else { 0.10 }), p.err)
+    } else if selected {
+        (p.accent_soft, p.accent)
+    } else if hot {
+        (p.hover, if dark { Color32::from_rgb(64, 64, 70) } else { Color32::from_rgb(206, 206, 214) })
+    } else {
+        (ui.visuals().faint_bg_color, p.border)
+    };
+    let r = CornerRadius::same(7);
+    ui.painter().rect_filled(rect, r, fill);
+    ui.painter().rect_stroke(rect, r, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, text_col);
+    resp
+}
+
+/// Stepped slider for OCR DPI (150..=400, step 50).
+fn dpi_slider(ui: &mut egui::Ui, id: &str, dpi: &mut u32, dark: bool) -> bool {
+    let p = palette(dark);
+    let w = ui.available_width();
+    let (_, rect) = ui.allocate_space(egui::vec2(w, 22.0));
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click_and_drag());
+    let pad = 8.0;
+    let left = rect.left() + pad;
+    let right = rect.right() - pad;
+    let track_w = (right - left).max(1.0);
+    let cy = rect.center().y;
+    let track = Rect::from_min_max(egui::pos2(left, cy - 2.0), egui::pos2(right, cy + 2.0));
+    ui.painter().rect_filled(track, CornerRadius::same(2), p.track);
+
+    let norm = ((*dpi as f32 - 150.0) / 250.0).clamp(0.0, 1.0);
+    let thumb_x = left + track_w * norm;
+    let active = Rect::from_min_max(track.min, egui::pos2(thumb_x, track.max.y));
+    ui.painter().rect_filled(active, CornerRadius::same(2), p.accent);
+
+    for k in 0..=5 {
+        let tx = left + track_w * (k as f32 / 5.0);
+        let on_active = tx <= thumb_x + 0.5;
+        let dot_col = if on_active { Color32::from_white_alpha(180) } else { p.muted.gamma_multiply(0.5) };
+        ui.painter().circle_filled(egui::pos2(tx, cy), 1.5, dot_col);
+    }
+
+    let hot = resp.hovered() || resp.dragged();
+    let radius = if hot { 7.5 } else { 6.5 };
+    let center = egui::pos2(thumb_x, cy);
+    ui.painter().circle_filled(center + egui::vec2(0.0, 1.0), radius, Color32::from_black_alpha(if dark { 90 } else { 35 }));
+    ui.painter().circle_filled(center, radius, Color32::WHITE);
+    ui.painter().circle_stroke(center, radius, Stroke::new(1.5, p.accent));
+
+    let mut changed = false;
+    if (resp.is_pointer_button_down_on() || resp.dragged())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - left) / track_w).clamp(0.0, 1.0);
+        let next = 150 + ((t * 5.0).round() as u32) * 50;
+        if next != *dpi {
+            *dpi = next;
+            changed = true;
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
+    }
+    changed
+}
+
+/// Thin horizontal hairline divider for settings cards.
+fn hdivider(ui: &mut egui::Ui, dark: bool) {
+    let p = palette(dark);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 5.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(1.0, p.border));
+}
+
+/// Labeled card group for the settings popover.
+fn settings_section(ui: &mut egui::Ui, title: &str, dark: bool, body: impl FnOnce(&mut egui::Ui)) {
+    let p = palette(dark);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(title).small().strong().color(p.muted));
+    });
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            body(ui);
+        });
 }
 
 /// Compact text toggle inside the search field (.* / Aa / $1)
@@ -1045,72 +1212,10 @@ impl App {
                 }
                 ui.add_space(10.0);
                 ui.spacing_mut().item_spacing.x = 4.0;
-                let settings = icons::button(ui, Icon::Settings, tr("设置"));
-                egui::Popup::menu(&settings).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                    ui.set_width(300.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    let field = |ui: &mut egui::Ui, text: &str| {
-                        ui.label(RichText::new(text).small().color(p.muted));
-                    };
-                    field(ui, tr("界面语言"));
-                    let before_lang = self.prefs.lang;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.prefs.lang, None, tr("跟随系统"));
-                        for l in Lang::ALL {
-                            ui.selectable_value(&mut self.prefs.lang, Some(l), l.native_name());
-                        }
-                    });
-                    if self.prefs.lang != before_lang {
-                        i18n::set(self.prefs.lang.unwrap_or_else(i18n::system_lang));
-                        ui.ctx().request_repaint();
-                    }
-                    ui.separator();
-                    field(ui, "OCR");
-                    segmented(
-                        ui,
-                        "ocr_mode",
-                        &mut self.prefs.ocr.mode,
-                        &[(OcrMode::Auto, None, tr("自动")), (OcrMode::Always, None, tr("总是")), (OcrMode::Never, None, tr("不使用"))],
-                        false,
-                        dark,
-                    );
-                    field(ui, tr("OCR 语言"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.prefs.ocr.lang, "auto".to_string(), tr("自动"));
-                        for (tag, name) in self.ocr_langs.clone() {
-                            ui.selectable_value(&mut self.prefs.ocr.lang, tag.clone(), name).on_hover_text(tag);
-                        }
-                        // Saved language no longer installed: still show it as selected
-                        let cur = self.prefs.ocr.lang.clone();
-                        if cur != "auto" && !self.ocr_langs.iter().any(|(t, _)| *t == cur) {
-                            ui.selectable_value(&mut self.prefs.ocr.lang, cur.clone(), RichText::new(trf("{}（未安装）", &[&cur])).color(p.err));
-                        }
-                    });
-                    if self.ocr_langs.is_empty() {
-                        ui.label(RichText::new(tr("系统未安装 OCR 语言包")).small().color(p.err));
-                    }
-                    field(ui, tr("OCR 清晰度（DPI）"));
-                    ui.add(egui::Slider::new(&mut self.prefs.ocr.dpi, 150..=400).step_by(50.0));
-                    ui.separator();
-                    ui.checkbox(&mut self.prefs.show_boxes, tr("预览中显示文字框"));
-                    ui.checkbox(&mut self.prefs.numeric, tr("Excel：数字按数值写入"));
-                    ui.separator();
-                    field(ui, tr("关于"));
-                    ui.label(format!("PDF Text Export v{}", crate::update::CURRENT));
-                    ui.horizontal(|ui| {
-                        let checking = matches!(self.updater.state, crate::update::State::Checking);
-                        let label = if checking { tr("正在检查…") } else { tr("检查更新") };
-                        if ui.add_enabled(!checking, egui::Button::new(label)).clicked() {
-                            self.updater.check(ui.ctx(), true);
-                        }
-                        if ui.button(tr("开源许可")).clicked()
-                            && let Err(e) = show_licenses()
-                        {
-                            self.toast(e, true, now);
-                        }
-                    });
-                    ui.checkbox(&mut self.prefs.auto_update, tr("启动时自动检查更新"));
-                });
+                let settings_id = ui.scope_id().with("settings_btn");
+                let settings_open = egui::Popup::is_id_open(ui.ctx(), settings_id.with("popup"));
+                let settings = icons::button_active(ui, settings_id, Icon::Settings, settings_open, tr("设置"));
+                self.settings_menu(&settings, now);
                 let (icon, tip) = if dark { (Icon::Sun, tr("切换到浅色")) } else { (Icon::Moon, tr("切换到深色")) };
                 if icons::button(ui, icon, tip).clicked() {
                     self.prefs.dark = !self.prefs.dark;
@@ -1164,6 +1269,150 @@ impl App {
                 self.reprocess((0..self.pages.len()).collect(), false);
             }
         }
+    }
+
+    fn settings_menu(&mut self, settings: &egui::Response, now: f64) {
+        let ctx = settings.ctx.clone();
+        let dark = self.prefs.dark;
+        let p = palette(dark);
+        let popup_frame = egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(1.0, if dark { Color32::from_rgb(54, 54, 62) } else { p.border }))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(ctx.global_style().visuals.window_shadow)
+            .inner_margin(egui::Margin::same(12));
+        let max_h = (ctx.content_rect().height() - 116.0).max(240.0);
+        egui::Popup::from_toggle_button_response(settings)
+            .layout(Layout::top_down_justified(Align::Min))
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .frame(popup_frame)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(368.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    icons::show(ui, Icon::Settings, 15.0, p.accent);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(tr("设置")).size(15.0).strong().color(ui.visuals().strong_text_color()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::small_button(ui, Icon::Close, tr("关闭")).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                egui::ScrollArea::vertical().id_salt("settings_scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    settings_section(ui, tr("常规"), dark, |ui| {
+                        ui.label(RichText::new(tr("界面语言")).size(13.0).color(ui.visuals().text_color()));
+                        let mut lang_opts = Vec::with_capacity(1 + Lang::ALL.len());
+                        lang_opts.push((None, None, tr("跟随系统")));
+                        for l in Lang::ALL {
+                            lang_opts.push((Some(l), None, l.native_name()));
+                        }
+                        if segmented_fill(ui, "ui_lang", &mut self.prefs.lang, &lang_opts, dark) {
+                            i18n::set(self.prefs.lang.unwrap_or_else(i18n::system_lang));
+                            ui.ctx().request_repaint();
+                        }
+                        hdivider(ui, dark);
+                        toggle_row(ui, "show_boxes", &mut self.prefs.show_boxes, tr("预览中显示文字框"), dark);
+                        hdivider(ui, dark);
+                        toggle_row(ui, "excel_numeric", &mut self.prefs.numeric, tr("Excel：数字按数值写入"), dark);
+                    });
+
+                    ui.add_space(10.0);
+
+                    settings_section(ui, "OCR", dark, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("模式")).size(13.0).color(ui.visuals().text_color()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                segmented(
+                                    ui,
+                                    "ocr_mode",
+                                    &mut self.prefs.ocr.mode,
+                                    &[(OcrMode::Auto, None, tr("自动")), (OcrMode::Always, None, tr("总是")), (OcrMode::Never, None, tr("不使用"))],
+                                    false,
+                                    dark,
+                                );
+                            });
+                        });
+                        hdivider(ui, dark);
+                        ui.label(RichText::new(tr("识别语言")).size(13.0).color(ui.visuals().text_color()));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            let cur = self.prefs.ocr.lang.clone();
+                            let mut pick_lang = |ui: &mut egui::Ui, tag: &str, label: &str, tip: Option<&str>, err: bool| {
+                                let sel = self.prefs.ocr.lang == tag;
+                                let mut resp = choice_chip(ui, sel, label, err, dark);
+                                if let Some(t) = tip {
+                                    resp = resp.on_hover_text(t);
+                                }
+                                if resp.clicked() && !sel {
+                                    self.prefs.ocr.lang = tag.to_string();
+                                }
+                            };
+                            pick_lang(ui, "auto", tr("自动"), None, false);
+                            for (tag, name) in self.ocr_langs.clone() {
+                                pick_lang(ui, &tag, &name, Some(&tag), false);
+                            }
+                            if cur != "auto" && !self.ocr_langs.iter().any(|(t, _)| *t == cur) {
+                                let missing = trf("{}（未安装）", &[&cur]);
+                                pick_lang(ui, &cur, &missing, Some(&cur), true);
+                            }
+                        });
+                        if self.ocr_langs.is_empty() {
+                            ui.horizontal(|ui| {
+                                icons::show(ui, Icon::Alert, 13.0, p.err);
+                                ui.label(RichText::new(tr("系统未安装 OCR 语言包")).small().color(p.err));
+                            });
+                        }
+                        hdivider(ui, dark);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("清晰度")).size(13.0).color(ui.visuals().text_color()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                badge(ui, &format!("{} DPI", self.prefs.ocr.dpi), p.accent);
+                            });
+                        });
+                        dpi_slider(ui, "ocr_dpi", &mut self.prefs.ocr.dpi, dark);
+                    });
+
+                    ui.add_space(10.0);
+
+                    settings_section(ui, tr("关于"), dark, |ui| {
+                        ui.horizontal(|ui| {
+                            let (logo, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                            ui.painter().rect_filled(logo, CornerRadius::same(6), p.accent);
+                            icons::paint(ui.painter(), logo.shrink(4.5), Icon::File, Color32::WHITE);
+                            ui.add_space(2.0);
+                            ui.label(RichText::new("PDF Text Export").size(13.5).strong().color(ui.visuals().strong_text_color()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                badge(ui, &format!("v{}", crate::update::CURRENT), p.muted);
+                            });
+                        });
+                        hdivider(ui, dark);
+                        toggle_row(ui, "auto_update", &mut self.prefs.auto_update, tr("启动时自动检查更新"), dark);
+                        hdivider(ui, dark);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let checking = matches!(self.updater.state, crate::update::State::Checking);
+                            let label = if checking { tr("正在检查…") } else { tr("检查更新") };
+                            let check_btn = ui.add_enabled_ui(!checking, |ui| button(ui, Some(Icon::Refresh), label, Btn::Secondary, dark)).inner;
+                            if check_btn.clicked() {
+                                self.updater.check(&ctx, true);
+                            }
+                            if button(ui, Some(Icon::File), tr("开源许可"), Btn::Secondary, dark).clicked()
+                                && let Err(e) = show_licenses()
+                            {
+                                self.toast(e, true, now);
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     fn pages_panel(&mut self, ui: &mut egui::Ui) {
