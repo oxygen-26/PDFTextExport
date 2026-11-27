@@ -1711,6 +1711,13 @@ impl App {
                             {
                                 self.toast(e, true, now);
                             }
+                            let issues_url = format!("https://github.com/{}/issues", crate::update::REPO);
+                            if button(ui, Some(Icon::Bug), tr("BUG 报告"), Btn::Secondary, dark)
+                                .on_hover_text(&issues_url)
+                                .clicked()
+                            {
+                                crate::update::open_page(&issues_url);
+                            }
                         });
                     });
                 });

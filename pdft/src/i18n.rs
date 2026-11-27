@@ -313,6 +313,7 @@ static TABLE: &[[&str; 3]] = &[
     ["检查更新", "Check for updates", "更新を確認"],
     ["正在检查…", "Checking…", "確認中…"],
     ["开源许可", "Open-source licenses", "ライセンス"],
+    ["BUG 报告", "Bug report", "バグ報告"],
     ["启动时自动检查更新", "Check for updates on startup", "起動時に更新を確認"],
     ["新版本 v{}", "New version v{}", "新バージョン v{}"],
     ["正在下载更新…", "Downloading update…", "更新をダウンロード中…"],

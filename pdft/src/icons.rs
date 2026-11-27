@@ -33,6 +33,7 @@ pub enum Icon {
     Edit,
     Eye,
     Columns,
+    Bug,
 }
 
 /// Paint an icon inside rect
@@ -238,6 +239,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Columns => {
             rect(3.5, 4.5, 20.5, 19.5, 2.0);
             line(vec![p(12.0, 4.5), p(12.0, 19.5)]);
+        }
+        Icon::Bug => {
+            rect(8.0, 7.5, 16.0, 19.5, 4.0);
+            line(vec![p(9.0, 4.5), p(10.5, 7.5)]);
+            line(vec![p(15.0, 4.5), p(13.5, 7.5)]);
+            line(vec![p(8.2, 11.0), p(15.8, 11.0)]);
+            line(vec![p(12.0, 11.0), p(12.0, 19.5)]);
+            line(vec![p(4.5, 9.5), p(8.0, 11.5)]);
+            line(vec![p(19.5, 9.5), p(16.0, 11.5)]);
+            line(vec![p(4.0, 14.5), p(8.0, 14.5)]);
+            line(vec![p(20.0, 14.5), p(16.0, 14.5)]);
+            line(vec![p(5.0, 19.5), p(8.2, 17.5)]);
+            line(vec![p(19.0, 19.5), p(15.8, 17.5)]);
         }
     }
 }
