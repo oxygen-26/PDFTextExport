@@ -136,15 +136,23 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(4.5, 15.5), p(4.5, 19.5), p(19.5, 19.5), p(19.5, 15.5)]);
         }
         Icon::Refresh => {
+            use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
             let n = 40;
-            let (a0, a1) = (-1.2_f32, 4.3_f32);
+            let (a0, a1) = (0.70_f32, 5.76_f32);
             let pts: Vec<Pos2> = (0..=n).map(|i| {
                 let a = a0 + (a1 - a0) * i as f32 / n as f32;
                 p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
             }).collect();
             line(pts);
-            let (ex, ey) = (12.0 + 7.5 * a0.cos(), 12.0 + 7.5 * a0.sin());
-            line(vec![p(ex - 4.5, ey - 0.8), p(ex, ey), p(ex + 0.4, ey + 4.5)]);
+            let (ex, ey) = (12.0 + 7.5 * a1.cos(), 12.0 + 7.5 * a1.sin());
+            let dir = a1 + FRAC_PI_2;
+            let wing = 5.0_f32;
+            let (w1, w2) = (dir - 3.0 * FRAC_PI_4, dir + 3.0 * FRAC_PI_4);
+            line(vec![
+                p(ex + wing * w1.cos(), ey + wing * w1.sin()),
+                p(ex, ey),
+                p(ex + wing * w2.cos(), ey + wing * w2.sin()),
+            ]);
         }
         Icon::Scan => {
             line(vec![p(4.0, 9.0), p(4.0, 4.0), p(9.0, 4.0)]);
