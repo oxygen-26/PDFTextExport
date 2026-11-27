@@ -98,6 +98,10 @@ fn visuals(dark: bool) -> Visuals {
     // Selected: light accent background + accent text
     v.selection.bg_fill = p.accent.gamma_multiply(if dark { 0.26 } else { 0.14 });
     v.selection.stroke = Stroke::new(1.0, p.accent);
+    // Text input cursor: crisp, high-contrast blinking caret
+    v.text_cursor.stroke = Stroke::new(2.0, if dark { Color32::from_rgb(96, 165, 250) } else { p.accent });
+    v.text_cursor.blink = true;
+    v.text_cursor.preview = true;
     v.hyperlink_color = p.accent;
     v.slider_trailing_fill = true;
     v.window_corner_radius = CornerRadius::same(12);

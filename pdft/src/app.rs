@@ -1,5 +1,5 @@
 //! Main UI
-use crate::docx::{self, Block, PLACEHOLDER_RE, WordDoc};
+use crate::docx::{self, Block, PLACEHOLDER_RE, ParaAlign, WordDoc};
 use crate::icons::{self, Icon, WinCtl};
 use crate::model::*;
 use crate::pdf::{self, Cmd, Evt, Worker};
@@ -7,7 +7,7 @@ use crate::theme::{self, Palette, palette};
 use crate::xlsx::{self, ExcelDoc};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, TextureHandle, Vec2, text::LayoutJob,
+    StrokeKind, TextureHandle, Vec2, text::{CCursor, CCursorRange, LayoutJob},
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,19 @@ enum Pick {
 enum CenterTab {
     Pdf,
     Target,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum WordMode {
+    Edit,
+    Preview,
+    Split,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordFocus {
+    Para(usize),
+    Cell { block: usize, t: usize, r: usize, c: usize },
 }
 
 /// A visible line in the text list. Hits are kept sorted by (page, idx).
@@ -180,9 +193,15 @@ pub struct App {
     hits_cache: Option<HitsCache>,
 
     target: Option<Target>,
-    /// Word preview: last measured height per block, to skip laying out off-screen blocks
+    /// Word preview / editor: last measured height per block, to skip laying out off-screen blocks
     word_heights: Vec<f32>,
     word_heights_width: f32,
+    word_edit_heights: Vec<f32>,
+    word_edit_heights_width: f32,
+    word_mode: WordMode,
+    word_focus: Option<WordFocus>,
+    word_cursor_char: usize,
+    word_focus_req: Option<(WordFocus, Option<usize>)>,
     mappings: Vec<Mapping>,
     active: Option<usize>,
     tab: CenterTab,
@@ -218,6 +237,191 @@ fn open_external(p: &Path) {
 
 fn reveal(p: &Path) {
     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();
+}
+
+/// Vertically centered single-line input matching 30px control height
+fn singleline_edit<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text)
+        .align(Align2::LEFT_CENTER)
+        .margin(egui::Margin::symmetric(8, 0))
+}
+
+fn insert_into_word_focus_state(
+    doc: &mut WordDoc,
+    word_focus: &mut Option<WordFocus>,
+    word_cursor_char: &mut usize,
+    word_focus_req: &mut Option<(WordFocus, Option<usize>)>,
+    text: &str,
+) {
+    let Some(focus) = *word_focus else { return };
+    let added_chars = text.chars().count();
+    match focus {
+        WordFocus::Para(bi) => {
+            if let Some(Block::Para { text: cur, .. }) = doc.blocks.get(bi) {
+                let cur_chars = cur.chars().count();
+                let pos = (*word_cursor_char).min(cur_chars);
+                let byte_idx = cur.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(cur.len());
+                let mut next = cur.clone();
+                next.insert_str(byte_idx, text);
+                doc.edit_para(bi, next);
+                let new_pos = pos + added_chars;
+                *word_cursor_char = new_pos;
+                *word_focus_req = Some((focus, Some(new_pos)));
+            }
+        }
+        WordFocus::Cell { block, t, r, c } => {
+            if let Some(Block::Table(rows)) = doc.blocks.get(block)
+                && let Some(cur) = rows.get(r.saturating_sub(1)).and_then(|row| row.get(c.saturating_sub(1)))
+            {
+                let cur_chars = cur.chars().count();
+                let pos = (*word_cursor_char).min(cur_chars);
+                let byte_idx = cur.char_indices().nth(pos).map(|(b, _)| b).unwrap_or(cur.len());
+                let mut next = cur.clone();
+                next.insert_str(byte_idx, text);
+                doc.edit_cell(block, t, r, c, next);
+                let new_pos = pos + added_chars;
+                *word_cursor_char = new_pos;
+                *word_focus_req = Some((focus, Some(new_pos)));
+            }
+        }
+    }
+}
+
+fn first_word_focus(t: &Target) -> Option<(WordFocus, Option<usize>)> {
+    let Target::Word { doc, .. } = t else { return None };
+    first_word_focus_in_doc(doc)
+}
+
+fn first_word_focus_in_doc(doc: &WordDoc) -> Option<(WordFocus, Option<usize>)> {
+    for (bi, b) in doc.blocks.iter().enumerate() {
+        match b {
+            Block::Para { .. } => return Some((WordFocus::Para(bi), Some(0))),
+            Block::Table(rows) => {
+                if !rows.is_empty() && !rows[0].is_empty() {
+                    return Some((WordFocus::Cell { block: bi, t: 1, r: 1, c: 1 }, Some(0)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn focus_in_block(focus: WordFocus, bi: usize) -> bool {
+    match focus {
+        WordFocus::Para(p) => p == bi,
+        WordFocus::Cell { block, .. } => block == bi,
+    }
+}
+
+fn apply_word_focus_req(
+    ctx: &egui::Context,
+    req: &mut Option<(WordFocus, Option<usize>)>,
+    target_focus: WordFocus,
+    edit_id: egui::Id,
+    text: &str,
+) -> bool {
+    let Some((req_focus, req_pos)) = *req else { return false };
+    if req_focus != target_focus {
+        return false;
+    }
+    *req = None;
+    ctx.memory_mut(|m| m.request_focus(edit_id));
+    let mut state = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+    if let Some(pos) = req_pos {
+        let clamped = pos.min(text.chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(clamped))));
+    }
+    egui::TextEdit::store_state(ctx, edit_id, state);
+    true
+}
+
+fn apply_word_replaces(text: &str, replaces: &[(usize, String, String)]) -> Vec<(String, Option<usize>)> {
+    let mut segs: Vec<(String, Option<usize>)> = vec![(text.to_string(), None)];
+    for (mi, find, val) in replaces {
+        if find.is_empty() {
+            continue;
+        }
+        let mut next = Vec::with_capacity(segs.len());
+        for (seg, rep) in segs {
+            if rep.is_some() || !seg.contains(find.as_str()) {
+                next.push((seg, rep));
+                continue;
+            }
+            let mut rest = seg.as_str();
+            while let Some(pos) = rest.find(find.as_str()) {
+                if pos > 0 {
+                    next.push((rest[..pos].to_string(), None));
+                }
+                next.push((val.clone(), Some(*mi)));
+                rest = &rest[pos + find.len()..];
+            }
+            if !rest.is_empty() {
+                next.push((rest.to_string(), None));
+            }
+        }
+        segs = next;
+    }
+    segs
+}
+
+fn build_preview_job(
+    text: &str,
+    style: &crate::docx::ParaStyle,
+    wrap_w: f32,
+    p: &Palette,
+    text_col: Color32,
+    strong_col: Color32,
+    replaces: &[(usize, String, String)],
+    ph_index: &HashMap<&str, usize>,
+) -> (LayoutJob, Vec<(usize, usize, usize, String)>, bool) {
+    let font_size = style.font_size.unwrap_or(if style.bold { 14.5 } else { 13.5 });
+    let normal_col = if style.bold { strong_col } else { text_col };
+    let font = FontId::proportional(font_size);
+    let mut job = LayoutJob::default();
+    job.halign = match style.align {
+        ParaAlign::Left => Align::LEFT,
+        ParaAlign::Center => Align::Center,
+        ParaAlign::Right => Align::RIGHT,
+    };
+    job.wrap.max_width = wrap_w.max(20.0);
+
+    let segs = apply_word_replaces(text, replaces);
+    let mut ph_spans = Vec::new();
+    let mut cur_byte = 0usize;
+    for (seg, rep) in segs {
+        if rep.is_some() {
+            if !seg.is_empty() {
+                let mut fmt = egui::TextFormat::simple(font.clone(), p.accent);
+                fmt.background = p.accent_soft;
+                job.append(&seg, 0.0, fmt);
+                cur_byte += seg.len();
+            }
+        } else {
+            let mut pos = 0;
+            for m in PLACEHOLDER_RE.find_iter(&seg) {
+                if m.start() > pos {
+                    job.append(&seg[pos..m.start()], 0.0, egui::TextFormat::simple(font.clone(), normal_col));
+                    cur_byte += m.start() - pos;
+                }
+                let ph = m.as_str();
+                let mut fmt = egui::TextFormat::simple(font.clone(), normal_col);
+                fmt.background = p.hit;
+                job.append(ph, 0.0, fmt);
+                let bs = cur_byte;
+                cur_byte += ph.len();
+                if let Some(&pi) = ph_index.get(ph) {
+                    ph_spans.push((bs, cur_byte, pi, ph.to_string()));
+                }
+                pos = m.end();
+            }
+            if pos < seg.len() {
+                job.append(&seg[pos..], 0.0, egui::TextFormat::simple(font.clone(), normal_col));
+                cur_byte += seg.len() - pos;
+            }
+        }
+    }
+    let empty = cur_byte == 0;
+    (job, ph_spans, empty)
 }
 
 /// Small tag: neutral gray background, tintable text
@@ -617,6 +821,12 @@ impl App {
             target: None,
             word_heights: vec![],
             word_heights_width: 0.0,
+            word_edit_heights: vec![],
+            word_edit_heights_width: 0.0,
+            word_mode: WordMode::Split,
+            word_focus: None,
+            word_cursor_char: 0,
+            word_focus_req: None,
             mappings: vec![],
             active: None,
             tab: CenterTab::Pdf,
@@ -698,8 +908,12 @@ impl App {
                 m.target.clear();
             }
         }
-        self.target = Some(t);
         self.word_heights.clear();
+        self.word_edit_heights.clear();
+        self.word_focus = None;
+        self.word_cursor_char = 0;
+        self.word_focus_req = first_word_focus(&t);
+        self.target = Some(t);
         self.tab = CenterTab::Target;
         Ok(())
     }
@@ -1088,7 +1302,10 @@ impl App {
         }
         let Some(out) = d.save_file() else { return };
         let result = match t {
-            Target::Word { .. } => docx::fill(&src, &out, &self.mappings),
+            Target::Word { doc, .. } => {
+                let edits = doc.pending_edits();
+                docx::fill_with_edits(&src, &out, &self.mappings, Some(&edits))
+            }
             Target::Excel { sheet, .. } => xlsx::fill(&src, &out, &self.mappings, *sheet, self.prefs.numeric),
         };
         match result {
@@ -1507,26 +1724,48 @@ impl App {
         let ctx = ui.ctx().clone();
         let now = Self::now(&ctx);
         // Search field with inline toggles
+        let search_id = ui.scope_id().with("filter_input");
+        let focused = ctx.memory(|m| m.has_focus(search_id));
+        let border_col = if self.filter_error.is_some() { p.err } else if focused { p.accent } else { p.border };
         egui::Frame::new()
             .fill(ui.visuals().extreme_bg_color)
-            .stroke(Stroke::new(1.0, if self.filter_error.is_some() { p.err } else { p.border }))
+            .stroke(Stroke::new(1.0, border_col))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin { left: 10, right: 4, top: 3, bottom: 3 })
+            .inner_margin(egui::Margin { left: 10, right: 5, top: 3, bottom: 3 })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(egui::vec2(row_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().interact_size.y = 24.0;
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    icons::show(ui, Icon::Search, 14.0, p.muted);
-                    let tools_w = 3.0 * 30.0 + if self.filter.is_empty() { 0.0 } else { 26.0 };
-                    let r = ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(tr("搜索")).frame(egui::Frame::NONE).desired_width((ui.available_width() - tools_w).max(40.0)));
-                    if let Some(e) = &self.filter_error {
+                    icons::show(ui, Icon::Search, 14.0, if focused { p.accent } else { p.muted });
+                    ui.add_space(2.0);
+                    let mut error_resp: Option<egui::Response> = None;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        chip_toggle(ui, &mut self.filter_extract, "$1", tr("仅取匹配"), dark);
+                        chip_toggle(ui, &mut self.filter_case, "Aa", tr("区分大小写"), dark);
+                        chip_toggle(ui, &mut self.filter_regex, ".*", tr("正则"), dark);
+                        if !self.filter.is_empty() && icons::small_button(ui, Icon::Close, tr("清空")).clicked() {
+                            self.filter.clear();
+                        }
+                        let edit_w = (ui.available_width() - 2.0).max(40.0);
+                        ui.allocate_ui_with_layout(egui::vec2(edit_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.filter)
+                                    .id(search_id)
+                                    .hint_text(tr("搜索"))
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .align(Align2::LEFT_CENTER)
+                                    .min_size(egui::vec2(edit_w, 24.0))
+                                    .desired_width(edit_w),
+                            );
+                            error_resp = Some(r);
+                        });
+                    });
+                    if let (Some(e), Some(r)) = (&self.filter_error, error_resp) {
                         r.on_hover_text(e);
                     }
-                    if !self.filter.is_empty() && icons::small_button(ui, Icon::Close, tr("清空")).clicked() {
-                        self.filter.clear();
-                    }
-                    chip_toggle(ui, &mut self.filter_regex, ".*", tr("正则"), dark);
-                    chip_toggle(ui, &mut self.filter_case, "Aa", tr("区分大小写"), dark);
-                    chip_toggle(ui, &mut self.filter_extract, "$1", tr("仅取匹配"), dark);
                 });
             });
         ui.add_space(2.0);
@@ -1740,7 +1979,8 @@ impl App {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let enabled = self.target.is_some() && self.mappings.iter().any(|m| m.enabled);
+                let word_dirty = matches!(&self.target, Some(Target::Word { doc, .. }) if doc.is_dirty());
+                let enabled = self.target.is_some() && (self.mappings.iter().any(|m| m.enabled) || word_dirty);
                 ui.add_enabled_ui(enabled, |ui| {
                     if button(ui, Some(Icon::Download), tr("写入并另存为…"), Btn::Primary, dark).clicked() {
                         self.do_fill(now);
@@ -1768,6 +2008,12 @@ impl App {
         ui.add_space(4.0);
 
         if self.mappings.is_empty() {
+            let r = ui.available_rect_before_wrap();
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(tr("在右侧选中文字后点击「加入映射」，或在目标文档中点击位置添加")).color(p.muted));
+                });
+            });
             return;
         }
 
@@ -1778,15 +2024,21 @@ impl App {
         // The joined selection is only built when a tooltip or click needs it (not every frame)
         let has_sel = !self.selected.is_empty();
         let mut tip_resp: Option<egui::Response> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new("mapgrid").num_columns(8).striped(false).spacing([8.0, 4.0]).min_row_height(30.0).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            let avail = ui.available_width();
+            let flex = (avail - 276.0).max(520.0);
+            let target_w = (flex * 0.21).clamp(130.0, 200.0);
+            let old_w = (flex * 0.16).clamp(90.0, 170.0);
+            let val_w = (flex * 0.38).clamp(210.0, 420.0);
+            let rule_w = (flex * 0.25).clamp(130.0, 280.0);
+            egui::Grid::new("mapgrid").num_columns(8).striped(false).spacing([8.0, 4.0]).min_row_height(22.0).show(ui, |ui| {
                 for h in ["", tr("启用"), tr("类型"), tr("目标位置"), tr("原值"), tr("写入值"), tr("提取规则"), ""] {
                     ui.label(RichText::new(h).small().color(p.muted));
                 }
                 ui.end_row();
                 for (i, m) in self.mappings.iter_mut().enumerate() {
                     let is_active = self.active == Some(i);
-                    let (dr, dresp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::click());
+                    let (dr, dresp) = ui.allocate_exact_size(egui::vec2(20.0, 30.0), Sense::click());
                     let c = dr.center();
                     if is_active {
                         ui.painter().circle_stroke(c, 6.0, Stroke::new(1.5, p.accent));
@@ -1798,40 +2050,43 @@ impl App {
                     if dresp.on_hover_text(format!("#{}", i + 1)).clicked() {
                         self.active = if is_active { None } else { Some(i) };
                     }
-                    ui.checkbox(&mut m.enabled, "");
+                    ui.allocate_ui_with_layout(egui::vec2(26.0, 30.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.checkbox(&mut m.enabled, "");
+                    });
                     let kinds: &[FillKind] = match excel {
                         Some(true) => &[FillKind::ExcelCell],
                         Some(false) => &[FillKind::WordReplace, FillKind::WordTable, FillKind::WordAppend],
                         None => &[FillKind::ExcelCell, FillKind::WordReplace, FillKind::WordTable, FillKind::WordAppend],
                     };
-                    egui::ComboBox::from_id_salt(("kind", i)).width(96.0).selected_text(m.kind.label()).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt(("kind", i)).width(108.0).selected_text(m.kind.label()).show_ui(ui, |ui| {
                         for k in kinds {
                             ui.selectable_value(&mut m.kind, *k, k.label());
                         }
                     });
-                    let te = egui::TextEdit::singleline(&mut m.target).hint_text(m.kind.hint()).desired_width(150.0);
+                    let te = singleline_edit(&mut m.target).hint_text(m.kind.hint()).desired_width(target_w);
                     let r = ui.add_enabled(m.kind != FillKind::WordAppend, te);
                     if r.gained_focus() {
                         self.active = Some(i);
                     }
-                    let old = &olds[i];
-                    match old {
-                        Some(o) => {
-                            ui.add(egui::Label::new(RichText::new(o).color(p.muted)).truncate()).on_hover_text(o);
+                    ui.allocate_ui_with_layout(egui::vec2(old_w, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                        match &olds[i] {
+                            Some(o) => {
+                                ui.add(egui::Label::new(RichText::new(o).color(p.muted)).truncate()).on_hover_text(o);
+                            }
+                            None if m.target.is_empty() && m.kind != FillKind::WordAppend => {
+                                ui.label(RichText::new(tr("待指定")).color(p.warn).small());
+                            }
+                            None if excel.is_none() => {
+                                ui.label("");
+                            }
+                            None => {
+                                ui.label(RichText::new(tr("位置无效")).color(p.err).small());
+                            }
                         }
-                        None if m.target.is_empty() && m.kind != FillKind::WordAppend => {
-                            ui.label(RichText::new(tr("待指定")).color(p.warn).small());
-                        }
-                        None if excel.is_none() => {
-                            ui.label("");
-                        }
-                        None => {
-                            ui.label(RichText::new(tr("位置无效")).color(p.err).small());
-                        }
-                    }
-                    ui.add(egui::TextEdit::singleline(&mut m.value).desired_width(260.0));
-                    ui.add(egui::TextEdit::singleline(&mut m.rule).desired_width(200.0).hint_text("regex").font(egui::TextStyle::Monospace));
-                    ui.horizontal(|ui| {
+                    });
+                    ui.add(singleline_edit(&mut m.value).desired_width(val_w));
+                    ui.add(singleline_edit(&mut m.rule).desired_width(rule_w).hint_text("regex").font(egui::TextStyle::Monospace));
+                    ui.allocate_ui_with_layout(egui::vec2(48.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         ui.add_enabled_ui(has_sel, |ui| {
                             let r = icons::small_button(ui, Icon::ArrowDown, tr("取值"));
@@ -1895,10 +2150,12 @@ impl App {
                         self.current -= 1;
                     }
                 });
+                ui.add_space(3.0);
                 let mut page_no = self.current + 1;
                 ui.add(egui::DragValue::new(&mut page_no).range(1..=n).speed(0.1));
                 self.current = page_no - 1;
-                ui.label(RichText::new(format!(" / {n} ")).color(p.muted));
+                ui.add_space(3.0);
+                ui.label(RichText::new(format!("/ {n} ")).color(p.muted));
                 ui.add_enabled_ui(self.current + 1 < n, |ui| {
                     if icons::button(ui, Icon::ChevronRight, tr("下一页")).clicked() {
                         self.current += 1;
@@ -1908,7 +2165,7 @@ impl App {
                 if icons::button(ui, Icon::Minus, tr("缩小")).clicked() {
                     self.zoom = (self.zoom / 1.2).max(0.3);
                 }
-                if ui.add(egui::Button::new(format!("{:.0}%", self.zoom * 100.0)).frame(false).min_size(egui::vec2(52.0, 0.0))).on_hover_text(tr("恢复适应宽度")).clicked() {
+                if ui.add(egui::Button::new(format!("{:.0}%", self.zoom * 100.0)).frame(false).min_size(egui::vec2(52.0, ui.spacing().interact_size.y))).on_hover_text(tr("恢复适应宽度")).clicked() {
                     self.zoom = 1.0;
                 }
                 if icons::button(ui, Icon::Plus, tr("放大")).clicked() {
@@ -2128,7 +2385,7 @@ impl App {
         let p = palette(self.prefs.dark);
         let dark = self.prefs.dark;
         let now = Self::now(ui.ctx());
-        if self.target.is_none() {
+        let Some(mut target) = self.target.take() else {
             self.empty_state(ui, Icon::Table, tr("打开 Word / Excel"), |app| {
                 if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
                     if let Err(e) = app.open_target(f) {
@@ -2137,12 +2394,13 @@ impl App {
                 }
             });
             return;
-        }
+        };
         let mut actions = (false, false, false);
         let toolbar = card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::symmetric(6, 4));
         let mut pick = None;
-        match &mut self.target {
-            Some(Target::Excel { doc, sheet, .. }) => {
+        let mut do_save = false;
+        match &mut target {
+            Target::Excel { doc, sheet, .. } => {
                 toolbar.show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let opts: Vec<(usize, Option<Icon>, &str)> = doc.sheets.iter().enumerate().map(|(i, n)| (i, None, n.as_str())).collect();
@@ -2243,162 +2501,131 @@ impl App {
                     });
                 });
             }
-            Some(Target::Word { doc, .. }) => {
+            Target::Word { doc, .. } => {
                 let mut placeholder_map: HashMap<String, usize> = HashMap::new();
+                let mut table_map: HashMap<(usize, usize, usize), (usize, bool)> = HashMap::new();
+                let mut replaces: Vec<(usize, String, String)> = Vec::new();
+                let mut appends: Vec<(usize, String)> = Vec::new();
                 for (i, m) in self.mappings.iter().enumerate() {
-                    if m.kind == FillKind::WordReplace && !m.target.is_empty() {
-                        placeholder_map.insert(m.target.clone(), i);
+                    match m.kind {
+                        FillKind::WordReplace if !m.target.is_empty() => {
+                            placeholder_map.insert(m.target.clone(), i);
+                            if m.enabled {
+                                replaces.push((i, m.target.clone(), m.value.clone()));
+                            }
+                        }
+                        FillKind::WordTable => {
+                            if let Some(k) = parse_table_target(&m.target) {
+                                table_map.insert(k, (i, m.enabled));
+                            }
+                        }
+                        FillKind::WordAppend if m.enabled => {
+                            appends.push((i, m.value.clone()));
+                        }
+                        _ => {}
                     }
                 }
-                let mut table_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
-                for (i, m) in self.mappings.iter().enumerate() {
-                    if m.kind == FillKind::WordTable {
-                        if let Some(k) = parse_table_target(&m.target) {
-                            table_map.insert(k, i);
+                let mapping_values: Vec<String> = self.mappings.iter().map(|m| m.value.clone()).collect();
+
+                toolbar.show(ui, |ui| {
+                    let single_row_actions = ui.available_width() >= 620.0;
+                    ui.horizontal(|ui| {
+                        let prev_mode = self.word_mode;
+                        segmented(
+                            ui,
+                            "word_mode",
+                            &mut self.word_mode,
+                            &[
+                                (WordMode::Edit, Some(Icon::Edit), tr("编辑")),
+                                (WordMode::Preview, Some(Icon::Eye), tr("预览")),
+                                (WordMode::Split, Some(Icon::Columns), tr("分栏")),
+                            ],
+                            false,
+                            dark,
+                        );
+                        if self.word_mode != prev_mode
+                            && self.word_mode != WordMode::Preview
+                            && self.word_focus.is_none()
+                            && self.word_focus_req.is_none()
+                        {
+                            self.word_focus_req = first_word_focus_in_doc(doc);
+                        }
+                        if single_row_actions && self.word_mode != WordMode::Preview {
+                            ui.add_space(4.0);
+                            vdivider(ui, dark);
+                            self.word_edit_actions(ui, doc, &mut do_save);
+                        }
+                        actions = target_actions(ui, self.active, dark);
+                    });
+                    if !single_row_actions && self.word_mode != WordMode::Preview {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            self.word_edit_actions(ui, doc, &mut do_save);
+                        });
+                    }
+                    if !doc.placeholders.is_empty() || self.word_mode != WordMode::Edit {
+                        ui.add_space(4.0);
+                        hdivider(ui, dark);
+                        ui.add_space(2.0);
+                        egui::ScrollArea::horizontal().id_salt("phs").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for (i, ph) in doc.placeholders.iter().enumerate() {
+                                    let used = placeholder_map.contains_key(ph);
+                                    if choice_chip(ui, used, ph, false, dark).clicked() {
+                                        pick = Some(Pick::Placeholder(i));
+                                    }
+                                }
+                                if choice_chip(ui, false, tr("文末追加"), false, dark).clicked() {
+                                    pick = Some(Pick::Append);
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+
+                let avail = ui.available_size();
+                match self.word_mode {
+                    WordMode::Edit => {
+                        self.word_editor_pane(ui, doc, &table_map, false);
+                    }
+                    WordMode::Preview => {
+                        self.word_preview_pane(ui, doc, &table_map, &replaces, &appends, &mapping_values, &mut pick, false);
+                    }
+                    WordMode::Split => {
+                        if avail.x >= 640.0 {
+                            let col_w = ((avail.x - 8.0) * 0.5).max(200.0);
+                            ui.allocate_ui_with_layout(avail, Layout::left_to_right(Align::Min), |ui| {
+                                ui.allocate_ui_with_layout(egui::vec2(col_w, avail.y), Layout::top_down(Align::Min), |ui| {
+                                    self.word_editor_pane(ui, doc, &table_map, true);
+                                });
+                                ui.add_space(8.0);
+                                ui.allocate_ui_with_layout(egui::vec2(col_w, avail.y), Layout::top_down(Align::Min), |ui| {
+                                    self.word_preview_pane(ui, doc, &table_map, &replaces, &appends, &mapping_values, &mut pick, true);
+                                });
+                            });
+                        } else {
+                            let half_h = ((avail.y - 8.0) * 0.5).max(160.0);
+                            ui.allocate_ui_with_layout(egui::vec2(avail.x, half_h), Layout::top_down(Align::Min), |ui| {
+                                self.word_editor_pane(ui, doc, &table_map, true);
+                            });
+                            ui.add_space(8.0);
+                            ui.allocate_ui_with_layout(egui::vec2(avail.x, half_h), Layout::top_down(Align::Min), |ui| {
+                                self.word_preview_pane(ui, doc, &table_map, &replaces, &appends, &mapping_values, &mut pick, true);
+                            });
                         }
                     }
                 }
-                toolbar.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 150.0).max(80.0);
-                        let h = ui.spacing().interact_size.y;
-                        ui.allocate_ui_with_layout(egui::vec2(w, h), Layout::left_to_right(Align::Center), |ui| {
-                            egui::ScrollArea::horizontal().id_salt("phs").show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    for (i, ph) in doc.placeholders.iter().enumerate() {
-                                        let used = placeholder_map.contains_key(ph);
-                                        if ui.add(egui::Button::new(RichText::new(ph).small()).selected(used)).clicked() {
-                                            pick = Some(Pick::Placeholder(i));
-                                        }
-                                    }
-                                    if ui.add(egui::Button::new(RichText::new(tr("文末追加")).small())).clicked() {
-                                        pick = Some(Pick::Append);
-                                    }
-                                });
-                            });
-                        });
-                        actions = target_actions(ui, self.active, dark);
-                    });
-                });
-                ui.add_space(4.0);
-                let text_col = ui.visuals().text_color();
-                let ph_index: HashMap<&str, usize> = doc.placeholders.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
-                let mapping_values: Vec<String> = self.mappings.iter().map(|m| m.value.clone()).collect();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordprev").show(ui, |ui| {
-                    egui::Frame::new()
-                        .fill(p.card)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(36, 28))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            let shown = doc.blocks.len().min(800);
-                            let width = ui.available_width();
-                            if self.word_heights.len() != shown || (self.word_heights_width - width).abs() > 0.5 {
-                                self.word_heights = vec![0.0; shown];
-                                self.word_heights_width = width;
-                            }
-                            let clip = ui.clip_rect();
-                            let mut tcount = 0;
-                            for (bi, block) in doc.blocks.iter().take(shown).enumerate() {
-                                if matches!(block, Block::Table(_)) {
-                                    tcount += 1;
-                                }
-                                // Off-screen block with a known height: reserve the space, skip layout
-                                let top = ui.cursor().top();
-                                let known = self.word_heights[bi];
-                                if known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
-                                    ui.add_space(known);
-                                    continue;
-                                }
-                                match block {
-                                    Block::Para(text) if text.trim().is_empty() => {
-                                        ui.add_space(6.0);
-                                    }
-                                    Block::Para(text) => {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            let mut pos = 0;
-                                            for m in PLACEHOLDER_RE.find_iter(text) {
-                                                if m.start() > pos {
-                                                    ui.label(RichText::new(&text[pos..m.start()]).color(text_col));
-                                                }
-                                                let ph = m.as_str();
-                                                let label = match placeholder_map.get(ph) {
-                                                    Some(mi) => RichText::new(format!("{}", mapping_values[*mi])).color(p.accent).background_color(p.accent_soft),
-                                                    None => RichText::new(ph).color(text_col).background_color(p.hit),
-                                                };
-                                                let r = ui.add(egui::Label::new(label).sense(Sense::click())).on_hover_text(ph);
-                                                if r.clicked() {
-                                                    if let Some(i) = ph_index.get(ph) {
-                                                        pick = Some(Pick::Placeholder(*i));
-                                                    }
-                                                }
-                                                pos = m.end();
-                                            }
-                                            if pos < text.len() {
-                                                ui.label(RichText::new(&text[pos..]).color(text_col));
-                                            }
-                                        });
-                                    }
-                                    Block::Table(rows) => {
-                                        ui.add_space(4.0);
-                                        ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
-                                        let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
-                                        let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(70.0, 220.0);
-                                        for (ri, row) in rows.iter().enumerate() {
-                                            let (row_rect, _) = ui.allocate_exact_size(egui::vec2(cw * ncols as f32, 28.0), Sense::hover());
-                                            if !ui.is_rect_visible(row_rect) {
-                                                continue;
-                                            }
-                                            for (ci, cell) in row.iter().enumerate() {
-                                                let r = Rect::from_min_size(row_rect.min + egui::vec2(cw * ci as f32, 0.0), egui::vec2(cw, 28.0));
-                                                let key = (tcount, ri + 1, ci + 1);
-                                                let resp = ui.interact(r, ui.scope_id().with(("wt", key)), Sense::click());
-                                                let mi = table_map.get(&key);
-                                                if mi.is_some() {
-                                                    ui.painter().rect_filled(r, CornerRadius::ZERO, p.accent_soft);
-                                                } else if resp.hovered() {
-                                                    ui.painter().rect_filled(r, CornerRadius::ZERO, ui.visuals().widgets.hovered.weak_bg_fill);
-                                                }
-                                                ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.8, p.border), StrokeKind::Inside);
-                                                let (t, c) = match mi {
-                                                    Some(i) => (mapping_values[*i].clone(), p.accent),
-                                                    None => (cell.replace('\n', " "), text_col),
-                                                };
-                                                let mut job = LayoutJob::simple_singleline(t, FontId::proportional(12.5), c);
-                                                job.wrap.max_width = cw - 8.0;
-                                                job.wrap.max_rows = 1;
-                                                job.wrap.break_anywhere = true;
-                                                job.wrap.overflow_character = Some('…');
-                                                let g = ui.painter().layout_job(job);
-                                                ui.painter().galley(egui::pos2(r.left() + 4.0, r.center().y - g.size().y / 2.0), g, c);
-                                                let resp = if resp.hovered() {
-                                                    resp.on_hover_text(trf("表格{} 第{}行 第{}列\n{}", &[&key.0, &key.1, &key.2, &(if cell.is_empty() { tr("（空）") } else { cell })]))
-                                                } else {
-                                                    resp
-                                                };
-                                                if resp.clicked() {
-                                                    pick = Some(Pick::Table { t: key.0, r: key.1, c: key.2 });
-                                                }
-                                            }
-                                        }
-                                        ui.add_space(6.0);
-                                    }
-                                }
-                                self.word_heights[bi] = ui.cursor().top() - top;
-                            }
-                            if doc.blocks.len() > 800 {
-                                ui.label(RichText::new(tr("……（仅预览前 800 段）")).color(p.muted));
-                            }
-                        });
-                });
             }
-            None => {}
         }
+        self.target = Some(target);
         if let Some(pk) = pick {
             self.apply_pick(pk, now);
+        }
+        if do_save {
+            self.do_fill(now);
         }
         let (open, reload, close) = actions;
         if open {
@@ -2411,7 +2638,514 @@ impl App {
         }
         if close {
             self.target = None;
+            self.word_focus = None;
+            self.word_cursor_char = 0;
+            self.word_focus_req = None;
         }
+    }
+
+    fn word_edit_actions(&mut self, ui: &mut egui::Ui, doc: &mut WordDoc, do_save: &mut bool) {
+        let dark = self.prefs.dark;
+        let p = palette(dark);
+        if icons::button(ui, Icon::Plus, tr("新增段落")).clicked() {
+            let bi = doc.add_para();
+            self.word_focus_req = Some((WordFocus::Para(bi), Some(0)));
+        }
+        if !self.selected.is_empty() && self.word_focus.is_some() {
+            if button(ui, Some(Icon::ArrowDown), tr("插入选中"), Btn::Secondary, dark).clicked() {
+                let txt = self.selected_values().join("\n");
+                insert_into_word_focus_state(
+                    doc,
+                    &mut self.word_focus,
+                    &mut self.word_cursor_char,
+                    &mut self.word_focus_req,
+                    &txt,
+                );
+            }
+        }
+        if doc.is_dirty() {
+            ui.add_space(2.0);
+            badge(ui, tr("已修改"), p.warn);
+            if icons::button(ui, Icon::Refresh, tr("还原编辑")).clicked() {
+                doc.revert_edits();
+                self.word_heights.clear();
+                self.word_edit_heights.clear();
+                if matches!(self.word_focus, Some(WordFocus::Para(bi)) if bi >= doc.orig_block_count()) {
+                    self.word_focus = None;
+                    self.word_cursor_char = 0;
+                }
+                if self.word_focus.is_none() {
+                    self.word_focus_req = first_word_focus_in_doc(doc);
+                }
+            }
+            if button(ui, Some(Icon::Download), tr("保存…"), Btn::Primary, dark).clicked() {
+                *do_save = true;
+            }
+        }
+    }
+
+    fn word_focus_label(&self) -> Option<String> {
+        match self.word_focus? {
+            WordFocus::Para(bi) => Some(trf("段落 {} · 光标 {}", &[&(bi + 1), &self.word_cursor_char])),
+            WordFocus::Cell { t, r, c, .. } => Some(trf("表格 {} ({},{}) · 光标 {}", &[&t, &r, &c, &self.word_cursor_char])),
+        }
+    }
+
+    fn word_editor_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &mut WordDoc,
+        table_map: &HashMap<(usize, usize, usize), (usize, bool)>,
+        show_header: bool,
+    ) {
+        let p = palette(self.prefs.dark);
+        let ctx = ui.ctx().clone();
+        card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::same(1)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if show_header || self.word_focus.is_some() {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, Icon::Edit, 13.0, p.accent);
+                            ui.label(RichText::new(tr("编辑文档")).small().strong().color(ui.visuals().strong_text_color()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(lbl) = self.word_focus_label() {
+                                    ui.label(RichText::new(lbl).small().color(p.muted));
+                                }
+                            });
+                        });
+                    });
+                ui.painter().line_segment(
+                    [egui::pos2(ui.min_rect().left(), ui.cursor().top()), egui::pos2(ui.min_rect().right(), ui.cursor().top())],
+                    Stroke::new(1.0, p.border),
+                );
+            }
+            let h_pad = if ui.available_width() < 520.0 { 16 } else { 28 };
+            egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordedit").show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(h_pad, 18)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown = doc.blocks.len().min(800);
+                    let width = ui.available_width();
+                    if self.word_edit_heights.len() != shown || (self.word_edit_heights_width - width).abs() > 0.5 {
+                        self.word_edit_heights = vec![0.0; shown];
+                        self.word_edit_heights_width = width;
+                    }
+                    let orig_count = doc.orig_block_count();
+                    let clip = ui.clip_rect();
+                    let mut tcount = 0usize;
+                    let mut remove_para: Option<usize> = None;
+                    for bi in 0..shown {
+                        if matches!(doc.blocks[bi], Block::Table(_)) {
+                            tcount += 1;
+                        }
+                        let force_show = self.word_focus_req.as_ref().is_some_and(|(f, _)| focus_in_block(*f, bi))
+                            || self.word_focus.as_ref().is_some_and(|f| focus_in_block(*f, bi));
+                        let top = ui.cursor().top();
+                        let known = self.word_edit_heights[bi];
+                        if !force_show && known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
+                            ui.add_space(known);
+                            continue;
+                        }
+                        match doc.blocks[bi].clone() {
+                            Block::Para { mut text, style } => {
+                                let this_focus = WordFocus::Para(bi);
+                                let edit_id = ui.make_persistent_id(("word_para_edit", bi));
+                                let requested = apply_word_focus_req(&ctx, &mut self.word_focus_req, this_focus, edit_id, &text);
+                                let has_focus = ctx.memory(|m| m.has_focus(edit_id));
+                                let is_last_focus = self.word_focus == Some(this_focus);
+                                let is_added = bi >= orig_count;
+                                let font_size = style.font_size.unwrap_or(if style.bold { 14.5 } else { 13.5 });
+                                let text_col = if style.bold { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                                let align2 = match style.align {
+                                    ParaAlign::Left => Align2::LEFT_TOP,
+                                    ParaAlign::Center => Align2::CENTER_TOP,
+                                    ParaAlign::Right => Align2::RIGHT_TOP,
+                                };
+                                let stroke = if has_focus {
+                                    Stroke::new(1.5, p.accent)
+                                } else if is_last_focus {
+                                    Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+                                } else if is_added {
+                                    Stroke::new(1.0, p.border)
+                                } else {
+                                    Stroke::NONE
+                                };
+                                let fill = if has_focus { p.accent_soft.gamma_multiply(0.28) } else { Color32::TRANSPARENT };
+                                let mut hovered_edit = false;
+                                let frame_resp = egui::Frame::new()
+                                    .fill(fill)
+                                    .stroke(stroke)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        let row_w = ui.available_width();
+                                        let edit_w = if is_added { (row_w - 26.0).max(40.0) } else { row_w };
+                                        let show_edit = |ui: &mut egui::Ui, w: f32| {
+                                            let show_hint = text.is_empty() && (is_added || has_focus);
+                                            let mut te = egui::TextEdit::multiline(&mut text)
+                                                .id(edit_id)
+                                                .frame(egui::Frame::NONE)
+                                                .margin(egui::Margin::symmetric(2, 1))
+                                                .desired_rows(1)
+                                                .desired_width(w)
+                                                .font(FontId::proportional(font_size))
+                                                .text_color(text_col)
+                                                .align(align2);
+                                            if show_hint {
+                                                te = te.hint_text(tr("输入内容…"));
+                                            }
+                                            let out = te.show(ui);
+                                            if out.response.response.changed() {
+                                                doc.edit_para(bi, text);
+                                            }
+                                            if out.response.response.has_focus() || requested {
+                                                self.word_focus = Some(this_focus);
+                                                if let Some(cr) = out.cursor_range {
+                                                    self.word_cursor_char = cr.primary.index.into();
+                                                }
+                                            }
+                                            if requested {
+                                                ui.scroll_to_rect(out.response.response.rect, None);
+                                            }
+                                            out.response.response.hovered()
+                                        };
+                                        if is_added {
+                                            ui.horizontal(|ui| {
+                                                hovered_edit = show_edit(ui, edit_w);
+                                                if icons::small_button(ui, Icon::Close, tr("删除")).clicked() {
+                                                    remove_para = Some(bi);
+                                                }
+                                            });
+                                        } else {
+                                            hovered_edit = show_edit(ui, edit_w);
+                                        }
+                                    });
+                                if !has_focus && !is_last_focus && (hovered_edit || frame_resp.response.hovered()) {
+                                    ui.painter().rect_stroke(frame_resp.response.rect, CornerRadius::same(6), Stroke::new(1.0, p.border), StrokeKind::Inside);
+                                }
+                            }
+                            Block::Table(rows) => {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
+                                let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+                                let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(80.0, 240.0);
+                                egui::ScrollArea::horizontal().id_salt(("wt_ed_scroll", bi)).show(ui, |ui| {
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                                        let mut cell_info = Vec::with_capacity(row.len());
+                                        let row_resp = ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                                            for (ci, cell) in row.iter().enumerate() {
+                                                let key = (tcount, ri + 1, ci + 1);
+                                                let this_focus = WordFocus::Cell { block: bi, t: key.0, r: key.1, c: key.2 };
+                                                let edit_id = ui.make_persistent_id(("word_cell_edit", bi, ri, ci));
+                                                let mut buf = cell.clone();
+                                                let requested = apply_word_focus_req(&ctx, &mut self.word_focus_req, this_focus, edit_id, &buf);
+                                                let has_focus = ctx.memory(|m| m.has_focus(edit_id));
+                                                let is_last_focus = self.word_focus == Some(this_focus);
+                                                let is_mapped = table_map.get(&key).is_some_and(|(_, en)| *en);
+                                                let cell_ui = ui.allocate_ui_with_layout(egui::vec2(cw, 28.0), Layout::top_down(Align::Min), |ui| {
+                                                    ui.set_min_width(cw);
+                                                    ui.set_max_width(cw);
+                                                    let te = egui::TextEdit::multiline(&mut buf)
+                                                        .id(edit_id)
+                                                        .frame(egui::Frame::NONE)
+                                                        .margin(egui::Margin::symmetric(6, 5))
+                                                        .desired_rows(1)
+                                                        .desired_width((cw - 12.0).max(20.0))
+                                                        .font(FontId::proportional(12.5))
+                                                        .text_color(if is_mapped { p.accent } else { ui.visuals().text_color() });
+                                                    let out = te.show(ui);
+                                                    if out.response.response.changed() {
+                                                        doc.edit_cell(bi, key.0, key.1, key.2, buf);
+                                                    }
+                                                    if out.response.response.has_focus() || requested {
+                                                        self.word_focus = Some(this_focus);
+                                                        if let Some(cr) = out.cursor_range {
+                                                            self.word_cursor_char = cr.primary.index.into();
+                                                        }
+                                                    }
+                                                    if requested {
+                                                        ui.scroll_to_rect(out.response.response.rect, None);
+                                                    }
+                                                    out.response.response.hovered()
+                                                });
+                                                cell_info.push((cell_ui.response.rect, has_focus, is_last_focus, is_mapped, cell_ui.inner));
+                                            }
+                                        });
+                                        let row_h = row_resp.response.rect.height().max(28.0);
+                                        let row_top = row_resp.response.rect.top();
+                                        let mut bg_shapes = Vec::new();
+                                        let mut focus_rect: Option<(Rect, Stroke)> = None;
+                                        for (crect, has_focus, is_last_focus, is_mapped, hovered) in cell_info {
+                                            let r = Rect::from_min_size(egui::pos2(crect.left(), row_top), egui::vec2(cw, row_h));
+                                            let fill = if has_focus {
+                                                p.accent_soft.gamma_multiply(0.32)
+                                            } else if is_mapped {
+                                                p.accent_soft.gamma_multiply(0.45)
+                                            } else if hovered {
+                                                ui.visuals().widgets.hovered.weak_bg_fill
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            if fill != Color32::TRANSPARENT {
+                                                bg_shapes.push(egui::Shape::rect_filled(r, CornerRadius::ZERO, fill));
+                                            }
+                                            ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.8, p.border), StrokeKind::Inside);
+                                            if has_focus {
+                                                focus_rect = Some((r, Stroke::new(1.5, p.accent)));
+                                            } else if is_last_focus && focus_rect.is_none() {
+                                                focus_rect = Some((r, Stroke::new(1.2, p.accent.gamma_multiply(0.6))));
+                                            }
+                                        }
+                                        ui.painter().set(bg_idx, bg_shapes);
+                                        if let Some((r, st)) = focus_rect {
+                                            ui.painter().rect_stroke(r, CornerRadius::ZERO, st, StrokeKind::Inside);
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        }
+                        self.word_edit_heights[bi] = ui.cursor().top() - top;
+                    }
+                    if let Some(bi) = remove_para
+                        && doc.remove_added_para(bi)
+                    {
+                        self.word_edit_heights.clear();
+                        self.word_heights.clear();
+                        self.word_focus = match self.word_focus {
+                            Some(WordFocus::Para(k)) if k == bi => None,
+                            Some(WordFocus::Para(k)) if k > bi => Some(WordFocus::Para(k - 1)),
+                            Some(WordFocus::Cell { block, t, r, c }) if block > bi => Some(WordFocus::Cell { block: block - 1, t, r, c }),
+                            other => other,
+                        };
+                    }
+                    if doc.blocks.len() > 800 {
+                        ui.label(RichText::new(tr("……（仅编辑前 800 段）")).color(p.muted));
+                    }
+                    ui.add_space(6.0);
+                    if button(ui, Some(Icon::Plus), tr("新增段落"), Btn::Secondary, self.prefs.dark).clicked() {
+                        let bi = doc.add_para();
+                        self.word_focus_req = Some((WordFocus::Para(bi), Some(0)));
+                    }
+                });
+            });
+        });
+    }
+
+    fn word_preview_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &WordDoc,
+        table_map: &HashMap<(usize, usize, usize), (usize, bool)>,
+        replaces: &[(usize, String, String)],
+        appends: &[(usize, String)],
+        mapping_values: &[String],
+        pick: &mut Option<Pick>,
+        show_header: bool,
+    ) {
+        let p = palette(self.prefs.dark);
+        let text_col = ui.visuals().text_color();
+        let strong_col = ui.visuals().strong_text_color();
+        let ph_index: HashMap<&str, usize> = doc.placeholders.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
+        card_frame(&p, egui::Margin::ZERO).inner_margin(egui::Margin::same(1)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if show_header {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            icons::show(ui, Icon::Eye, 13.0, p.accent);
+                            ui.label(RichText::new(tr("实时预览")).small().strong().color(ui.visuals().strong_text_color()));
+                        });
+                    });
+                ui.painter().line_segment(
+                    [egui::pos2(ui.min_rect().left(), ui.cursor().top()), egui::pos2(ui.min_rect().right(), ui.cursor().top())],
+                    Stroke::new(1.0, p.border),
+                );
+            }
+            let h_pad = if ui.available_width() < 520.0 { 16 } else { 28 };
+            egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt("wordprev").show(ui, |ui| {
+                egui::Frame::new().inner_margin(egui::Margin::symmetric(h_pad, 18)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let shown = doc.blocks.len().min(800);
+                    let width = ui.available_width();
+                    if self.word_heights.len() != shown || (self.word_heights_width - width).abs() > 0.5 {
+                        self.word_heights = vec![0.0; shown];
+                        self.word_heights_width = width;
+                    }
+                    let clip = ui.clip_rect();
+                    let mut tcount = 0usize;
+                    for (bi, block) in doc.blocks.iter().take(shown).enumerate() {
+                        if matches!(block, Block::Table(_)) {
+                            tcount += 1;
+                        }
+                        let top = ui.cursor().top();
+                        let known = self.word_heights[bi];
+                        if known > 0.0 && (top > clip.bottom() || top + known < clip.top()) {
+                            ui.add_space(known);
+                            continue;
+                        }
+                        match block {
+                            Block::Para { text, style } => {
+                                let (job, ph_spans, empty) = build_preview_job(
+                                    text,
+                                    style,
+                                    width,
+                                    &p,
+                                    text_col,
+                                    strong_col,
+                                    replaces,
+                                    &ph_index,
+                                );
+                                if empty {
+                                    let (_, resp) = ui.allocate_exact_size(egui::vec2(width, 14.0), Sense::click());
+                                    if resp.double_clicked() {
+                                        if self.word_mode == WordMode::Preview {
+                                            self.word_mode = WordMode::Split;
+                                        }
+                                        self.word_focus_req = Some((WordFocus::Para(bi), Some(0)));
+                                    }
+                                } else {
+                                    let galley = ui.painter().layout_job(job);
+                                    let h = galley.size().y.max(18.0);
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), Sense::click());
+                                    let origin = match style.align {
+                                        ParaAlign::Left => rect.left_top(),
+                                        ParaAlign::Center => egui::pos2(rect.center().x, rect.top()),
+                                        ParaAlign::Right => egui::pos2(rect.right(), rect.top()),
+                                    };
+                                    ui.painter().galley(origin, galley.clone(), text_col);
+                                    let mut hovered_ph: Option<(usize, &str)> = None;
+                                    if let Some(pos) = resp.hover_pos() {
+                                        let c = galley.cursor_from_pos(pos - origin);
+                                        let b_off = galley.text().char_indices().nth(c.index.into()).map(|(b, _)| b).unwrap_or(galley.text().len());
+                                        for (bs, be, pi, ph_str) in &ph_spans {
+                                            if b_off >= *bs && b_off < *be {
+                                                hovered_ph = Some((*pi, ph_str.as_str()));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some((pi, ph_str)) = hovered_ph {
+                                        let clicked = resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(ph_str).clicked();
+                                        if clicked {
+                                            *pick = Some(Pick::Placeholder(pi));
+                                        }
+                                    } else if resp.double_clicked() {
+                                        let cpos: usize = resp
+                                            .interact_pointer_pos()
+                                            .map(|pos| galley.cursor_from_pos(pos - origin).index.into())
+                                            .unwrap_or(0);
+                                        if self.word_mode == WordMode::Preview {
+                                            self.word_mode = WordMode::Split;
+                                        }
+                                        self.word_focus_req = Some((WordFocus::Para(bi), Some(cpos)));
+                                    }
+                                }
+                            }
+                            Block::Table(rows) => {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(trf("表格 {}", &[&tcount])).small().color(p.muted));
+                                let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+                                let cw = ((ui.available_width() - 4.0) / ncols as f32).clamp(70.0, 220.0);
+                                egui::ScrollArea::horizontal().id_salt(("wt_prev_scroll", bi)).show(ui, |ui| {
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        let mut row_galleys = Vec::with_capacity(row.len());
+                                        let mut row_h = 28.0_f32;
+                                        for (ci, cell) in row.iter().enumerate() {
+                                            let key = (tcount, ri + 1, ci + 1);
+                                            let mapped = table_map.get(&key).filter(|(_, en)| *en).map(|(i, _)| *i);
+                                            let g = if let Some(mi) = mapped {
+                                                let mut job = LayoutJob::simple(mapping_values[mi].replace('\n', " "), FontId::proportional(12.5), p.accent, (cw - 10.0).max(20.0));
+                                                job.wrap.max_rows = 3;
+                                                job.wrap.break_anywhere = true;
+                                                job.wrap.overflow_character = Some('…');
+                                                ui.painter().layout_job(job)
+                                            } else {
+                                                let cell_clean = cell.replace('\n', " ");
+                                                let (mut job, _, _) = build_preview_job(
+                                                    &cell_clean,
+                                                    &crate::docx::ParaStyle { align: ParaAlign::Left, bold: false, font_size: Some(12.5) },
+                                                    (cw - 10.0).max(20.0),
+                                                    &p,
+                                                    text_col,
+                                                    strong_col,
+                                                    replaces,
+                                                    &ph_index,
+                                                );
+                                                job.wrap.max_rows = 3;
+                                                job.wrap.break_anywhere = true;
+                                                job.wrap.overflow_character = Some('…');
+                                                ui.painter().layout_job(job)
+                                            };
+                                            row_h = row_h.max(g.size().y + 10.0);
+                                            row_galleys.push((key, mapped, cell, g));
+                                        }
+                                        let (row_rect, _) = ui.allocate_exact_size(egui::vec2(cw * ncols as f32, row_h), Sense::hover());
+                                        if !ui.is_rect_visible(row_rect) {
+                                            continue;
+                                        }
+                                        for (ci, (key, mapped, cell, g)) in row_galleys.into_iter().enumerate() {
+                                            let r = Rect::from_min_size(row_rect.min + egui::vec2(cw * ci as f32, 0.0), egui::vec2(cw, row_h));
+                                            let resp = ui.interact(r, ui.scope_id().with(("wt", key)), Sense::click());
+                                            if mapped.is_some() {
+                                                ui.painter().rect_filled(r, CornerRadius::ZERO, p.accent_soft);
+                                            } else if resp.hovered() {
+                                                ui.painter().rect_filled(r, CornerRadius::ZERO, ui.visuals().widgets.hovered.weak_bg_fill);
+                                            }
+                                            ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(0.8, p.border), StrokeKind::Inside);
+                                            let c = if mapped.is_some() { p.accent } else { text_col };
+                                            ui.painter().galley(egui::pos2(r.left() + 5.0, r.center().y - g.size().y / 2.0), g, c);
+                                            let resp = if resp.hovered() {
+                                                resp.on_hover_text(trf("表格{} 第{}行 第{}列\n{}", &[&key.0, &key.1, &key.2, &(if cell.is_empty() { tr("（空）") } else { cell })]))
+                                            } else {
+                                                resp
+                                            };
+                                            if resp.double_clicked() {
+                                                if self.word_mode == WordMode::Preview {
+                                                    self.word_mode = WordMode::Split;
+                                                }
+                                                self.word_focus_req = Some((WordFocus::Cell { block: bi, t: key.0, r: key.1, c: key.2 }, Some(0)));
+                                            } else if resp.clicked() {
+                                                *pick = Some(Pick::Table { t: key.0, r: key.1, c: key.2 });
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+                        }
+                        self.word_heights[bi] = ui.cursor().top() - top;
+                    }
+                    if doc.blocks.len() > 800 {
+                        ui.label(RichText::new(tr("……（仅预览前 800 段）")).color(p.muted));
+                    }
+                    if !appends.is_empty() {
+                        ui.add_space(8.0);
+                        hdivider(ui, self.prefs.dark);
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(tr("文末追加")).small().color(p.accent));
+                        for (_, val) in appends {
+                            if val.is_empty() {
+                                continue;
+                            }
+                            egui::Frame::new()
+                                .fill(p.accent_soft.gamma_multiply(0.5))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(val).color(p.accent));
+                                });
+                            ui.add_space(4.0);
+                        }
+                    }
+                });
+            });
+        });
     }
 
     fn overlays(&mut self, ctx: &egui::Context) {
@@ -2472,7 +3206,7 @@ impl App {
                     ui.label(RichText::new(tr("密码错误，请重试")).color(p.err));
                 }
                 ui.add_space(6.0);
-                let r = ui.add(egui::TextEdit::singleline(&mut pw).password(true).hint_text(tr("输入 PDF 打开密码")).desired_width(f32::INFINITY));
+                let r = ui.add(singleline_edit(&mut pw).password(true).hint_text(tr("输入 PDF 打开密码")).desired_width(f32::INFINITY));
                 r.request_focus();
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     submit = true;
@@ -2482,7 +3216,7 @@ impl App {
                     if primary_button(ui, tr("打开"), self.prefs.dark).clicked() {
                         submit = true;
                     }
-                    if ui.button(tr("取消")).clicked() {
+                    if button(ui, None, tr("取消"), Btn::Secondary, self.prefs.dark).clicked() {
                         cancel = true;
                     }
                 });
@@ -2523,12 +3257,12 @@ impl App {
                             open_external(o);
                             close = true;
                         }
-                        if ui.button(tr("打开所在文件夹")).clicked() {
+                        if button(ui, None, tr("打开所在文件夹"), Btn::Secondary, self.prefs.dark).clicked() {
                             reveal(o);
                             close = true;
                         }
                     }
-                    if ui.button(tr("关闭")).clicked() {
+                    if button(ui, None, tr("关闭"), Btn::Secondary, self.prefs.dark).clicked() {
                         close = true;
                     }
                 });
@@ -2569,7 +3303,7 @@ impl App {
                             ui.label(tr("正在下载更新…"));
                         });
                         ui.add_space(6.0);
-                        if ui.button(tr("后台下载")).clicked() {
+                        if button(ui, None, tr("后台下载"), Btn::Secondary, dark).clicked() {
                             close = true;
                         }
                     } else {
@@ -2580,7 +3314,7 @@ impl App {
                             if button(ui, Some(Icon::External), tr("查看发布页"), Btn::Secondary, dark).clicked() {
                                 update::open_page(&r.page);
                             }
-                            if ui.button(tr("稍后")).clicked() {
+                            if button(ui, None, tr("稍后"), Btn::Secondary, dark).clicked() {
                                 close = true;
                             }
                         });
@@ -2594,7 +3328,7 @@ impl App {
                         if primary_button(ui, tr("立即重启"), dark).clicked() {
                             restart = Some(exe.clone());
                         }
-                        if ui.button(tr("稍后")).clicked() {
+                        if button(ui, None, tr("稍后"), Btn::Secondary, dark).clicked() {
                             close = true;
                         }
                     });

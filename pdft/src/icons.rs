@@ -30,6 +30,9 @@ pub enum Icon {
     Table,
     External,
     Bell,
+    Edit,
+    Eye,
+    Columns,
 }
 
 /// Paint an icon inside rect
@@ -212,6 +215,29 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(pts);
             line(vec![p(12.0, 3.2), p(12.0, 4.8)]);
             line(vec![p(10.0, 18.5), p(10.8, 19.8), p(12.0, 20.2), p(13.2, 19.8), p(14.0, 18.5)]);
+        }
+        Icon::Edit => {
+            line(vec![p(16.0, 4.0), p(20.0, 8.0), p(9.0, 19.0), p(4.0, 20.0), p(5.0, 15.0), p(16.0, 4.0)]);
+            line(vec![p(13.5, 6.5), p(17.5, 10.5)]);
+        }
+        Icon::Eye => {
+            use std::f32::consts::PI;
+            let n = 18;
+            let mut pts = Vec::with_capacity(n * 2 + 2);
+            for i in 0..=n {
+                let t = i as f32 / n as f32;
+                pts.push(p(2.5 + 19.0 * t, 12.0 - 6.5 * (t * PI).sin()));
+            }
+            for i in 1..=n {
+                let t = i as f32 / n as f32;
+                pts.push(p(21.5 - 19.0 * t, 12.0 + 6.5 * (t * PI).sin()));
+            }
+            line(pts);
+            circle(p(12.0, 12.0), 3.0);
+        }
+        Icon::Columns => {
+            rect(3.5, 4.5, 20.5, 19.5, 2.0);
+            line(vec![p(12.0, 4.5), p(12.0, 19.5)]);
         }
     }
 }
