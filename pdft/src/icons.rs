@@ -29,6 +29,7 @@ pub enum Icon {
     Wand,
     Table,
     External,
+    Bell,
 }
 
 /// Paint an icon inside rect
@@ -188,6 +189,22 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(20.0, 4.0), p(11.0, 13.0)]);
             line(vec![p(17.5, 14.0), p(17.5, 19.5), p(4.5, 19.5), p(4.5, 6.5), p(10.0, 6.5)]);
         }
+        Icon::Bell => {
+            use std::f32::consts::PI;
+            let mut pts = Vec::with_capacity(18);
+            pts.push(p(5.0, 16.5));
+            pts.push(p(6.8, 13.5));
+            for i in 0..=12 {
+                let a = PI + (i as f32 / 12.0) * PI;
+                pts.push(p(12.0 + 5.0 * a.cos(), 10.0 + 5.2 * a.sin()));
+            }
+            pts.push(p(17.2, 13.5));
+            pts.push(p(19.0, 16.5));
+            pts.push(p(5.0, 16.5));
+            line(pts);
+            line(vec![p(12.0, 3.2), p(12.0, 4.8)]);
+            line(vec![p(10.0, 18.5), p(10.8, 19.8), p(12.0, 20.2), p(13.2, 19.8), p(14.0, 18.5)]);
+        }
     }
 }
 
@@ -206,6 +223,27 @@ pub fn button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {
 /// Frameless icon button with an explicit id and active (selected) highlight
 pub fn button_active(ui: &mut egui::Ui, id: egui::Id, icon: Icon, active: bool, tip: &str) -> Response {
     button_core(ui, Some(id), icon, active, tip, ui.spacing().interact_size.y, 16.0)
+}
+
+/// Tinted icon button with an optional corner notification dot.
+pub fn notify_button(ui: &mut egui::Ui, icon: Icon, tint: Color32, soft_bg: Color32, dot: Option<Color32>, cutout: Color32, tip: &str) -> Response {
+    let box_size = ui.spacing().interact_size.y;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+    let bg = if resp.is_pointer_button_down_on() {
+        soft_bg.lerp_to_gamma(tint, 0.22)
+    } else if resp.hovered() {
+        soft_bg.lerp_to_gamma(tint, 0.12)
+    } else {
+        soft_bg
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, tint);
+    if let Some(dot_col) = dot {
+        let c = Pos2::new(rect.right() - 6.5, rect.top() + 6.5);
+        ui.painter().circle_filled(c, 4.3, cutout);
+        ui.painter().circle_filled(c, 2.8, dot_col);
+    }
+    if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
 pub fn small_button(ui: &mut egui::Ui, icon: Icon, tip: &str) -> Response {

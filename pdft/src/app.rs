@@ -551,23 +551,25 @@ fn chip_toggle(ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str, dark: b
     }
 }
 
-/// Thin vertical divider for toolbars
 /// Lightweight spinner: asks for ~30 fps instead of a repaint every frame like `ui.spinner()`,
 /// which kept the whole UI redrawing at full refresh rate during long OCR runs.
+fn paint_spinner(ui: &egui::Ui, center: Pos2, r: f32, color: Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    let start = t * 5.0;
+    let points: Vec<Pos2> = (0..=20)
+        .map(|i| center + Vec2::angled(start + i as f32 / 20.0 * std::f32::consts::PI * 1.5) * r)
+        .collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
 fn spinner(ui: &mut egui::Ui, color: Color32) {
     let size = ui.spacing().interact_size.y;
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let t = ui.input(|i| i.time) as f32;
-    let r = rect.height() / 2.5;
-    let start = t * 5.0;
-    let points: Vec<Pos2> = (0..=20)
-        .map(|i| rect.center() + Vec2::angled(start + i as f32 / 20.0 * std::f32::consts::PI * 1.5) * r)
-        .collect();
-    ui.painter().add(egui::Shape::line(points, Stroke::new(2.0, color)));
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    paint_spinner(ui, rect.center(), rect.height() / 2.5, color);
 }
 
 fn vdivider(ui: &mut egui::Ui, dark: bool) {
@@ -1221,18 +1223,31 @@ impl App {
                     self.prefs.dark = !self.prefs.dark;
                     theme::apply(ui.ctx(), self.prefs.dark);
                 }
-                // Shown only while an update is pending; opens the update dialog
-                let pill = match &self.updater.state {
-                    crate::update::State::Available(r) => Some(trf("新版本 v{}", &[&r.version])),
-                    crate::update::State::Downloading(_) => Some(tr("正在下载更新…").to_string()),
-                    crate::update::State::Ready { .. } => Some(tr("重启以完成更新").to_string()),
-                    _ => None,
-                };
-                if let Some(text) = pill {
-                    ui.add_space(4.0);
-                    if button(ui, Some(Icon::Download), &text, Btn::Secondary, dark).clicked() {
-                        self.updater.dialog = true;
+                // Top bar icon notification when an update is available, downloading, or ready to restart
+                match &self.updater.state {
+                    crate::update::State::Available(r) => {
+                        let tip = trf("新版本 v{}", &[&r.version]);
+                        if icons::notify_button(ui, Icon::Bell, p.accent, p.accent_soft, Some(p.accent), p.canvas, &tip).clicked() {
+                            self.updater.dialog = true;
+                        }
                     }
+                    crate::update::State::Downloading(_) => {
+                        let box_size = ui.spacing().interact_size.y;
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+                        let bg = if resp.hovered() { p.accent_soft.lerp_to_gamma(p.accent, 0.12) } else { p.accent_soft };
+                        ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+                        paint_spinner(ui, rect.center(), 7.0, p.accent);
+                        if resp.on_hover_text(tr("正在下载更新…")).clicked() {
+                            self.updater.dialog = true;
+                        }
+                    }
+                    crate::update::State::Ready { .. } => {
+                        let soft = p.ok.gamma_multiply(if dark { 0.18 } else { 0.14 });
+                        if icons::notify_button(ui, Icon::Bell, p.ok, soft, Some(p.ok), p.canvas, tr("重启以完成更新")).clicked() {
+                            self.updater.dialog = true;
+                        }
+                    }
+                    _ => {}
                 }
                 ui.add_space(6.0);
                 vdivider(ui, dark);
@@ -1396,13 +1411,35 @@ impl App {
                         hdivider(ui, dark);
                         toggle_row(ui, "auto_update", &mut self.prefs.auto_update, tr("启动时自动检查更新"), dark);
                         hdivider(ui, dark);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let checking = matches!(self.updater.state, crate::update::State::Checking);
-                            let label = if checking { tr("正在检查…") } else { tr("检查更新") };
-                            let check_btn = ui.add_enabled_ui(!checking, |ui| button(ui, Some(Icon::Refresh), label, Btn::Secondary, dark)).inner;
-                            if check_btn.clicked() {
-                                self.updater.check(&ctx, true);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                            match &self.updater.state {
+                                crate::update::State::Available(r) => {
+                                    let label = trf("新版本 v{}", &[&r.version]);
+                                    if button(ui, Some(Icon::Bell), &label, Btn::Primary, dark).clicked() {
+                                        self.updater.dialog = true;
+                                        ui.close();
+                                    }
+                                }
+                                crate::update::State::Downloading(_) => {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        button(ui, Some(Icon::Download), tr("正在下载更新…"), Btn::Secondary, dark);
+                                    });
+                                }
+                                crate::update::State::Ready { .. } => {
+                                    if button(ui, Some(Icon::Refresh), tr("重启以完成更新"), Btn::Primary, dark).clicked() {
+                                        self.updater.dialog = true;
+                                        ui.close();
+                                    }
+                                }
+                                crate::update::State::Idle | crate::update::State::Checking => {
+                                    let checking = matches!(self.updater.state, crate::update::State::Checking);
+                                    let label = if checking { tr("正在检查…") } else { tr("检查更新") };
+                                    let check_btn = ui.add_enabled_ui(!checking, |ui| button(ui, Some(Icon::Refresh), label, Btn::Secondary, dark)).inner;
+                                    if check_btn.clicked() {
+                                        self.updater.check(&ctx, true);
+                                    }
+                                }
                             }
                             if button(ui, Some(Icon::File), tr("开源许可"), Btn::Secondary, dark).clicked()
                                 && let Err(e) = show_licenses()
