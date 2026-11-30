@@ -38,14 +38,32 @@ pub enum Icon {
     PanelRight,
 }
 
+#[inline]
+fn snap_coord(v: f32, odd_px: bool, ppp: f32) -> f32 {
+    if odd_px {
+        ((v * ppp).floor() + 0.5) / ppp
+    } else {
+        (v * ppp).round() / ppp
+    }
+}
+
 /// Paint an icon inside rect
 pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let ppp = painter.pixels_per_point().max(0.5);
     let s = rect.width().min(rect.height()) / 24.0;
     let o = rect.center() - Vec2::splat(12.0 * s);
     let p = |x: f32, y: f32| Pos2::new(o.x + x * s, o.y + y * s);
-    let w = (1.6 * s).max(1.1);
+    // Keep stroke proportional to icon size (never round 1.5px up to a chunky 2px)
+    let w = (1.55 * s).max(1.0 / ppp);
     let st = Stroke::new(w, color);
-    let line = |pts: Vec<Pos2>| painter.add(Shape::line(pts, st));
+    let line = |pts: Vec<Pos2>| {
+        if pts.len() == 2 {
+            painter.line_segment([pts[0], pts[1]], st);
+        } else {
+            painter.add(Shape::line(pts, st));
+        }
+    };
+    let closed = |pts: Vec<Pos2>| painter.add(Shape::closed_line(pts, st));
     let circle = |c: Pos2, r: f32| painter.circle_stroke(c, r * s, st);
     let rect = |x0: f32, y0: f32, x1: f32, y1: f32, r: f32| {
         painter.rect_stroke(Rect::from_min_max(p(x0, y0), p(x1, y1)), CornerRadius::same((r * s).round() as u8), st, egui::StrokeKind::Middle)
@@ -98,21 +116,32 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             }
         }
         Icon::Moon => {
-            // Outer circle minus an offset circle at top-right forms a crescent
+            // Outer circle minus an offset circle at top-right forms a smooth continuous crescent
             let (c1, r1) = ((12.0_f32, 12.0_f32), 8.5_f32);
             let (c2, r2) = ((17.0_f32, 7.0_f32), 7.0_f32);
             let n = 64;
             let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
             for (c, r, other, ro, outside) in [(c1, r1, c2, r2, true), (c2, r2, c1, r1, false)] {
-                for i in 0..n {
-                    let a0 = i as f32 * TAU / n as f32;
-                    let a1 = (i + 1) as f32 * TAU / n as f32;
-                    let q0 = (c.0 + r * a0.cos(), c.1 + r * a0.sin());
-                    let q1 = (c.0 + r * a1.cos(), c.1 + r * a1.sin());
-                    let keep = |q: (f32, f32)| if outside { dist(q, other) >= ro } else { dist(q, other) <= ro };
-                    if keep(q0) && keep(q1) {
-                        painter.line_segment([p(q0.0, q0.1), p(q1.0, q1.1)], st);
+                let sample = |i: usize| {
+                    let a = (i % n) as f32 * TAU / n as f32;
+                    (c.0 + r * a.cos(), c.1 + r * a.sin())
+                };
+                let keep = |q: (f32, f32)| if outside { dist(q, other) >= ro } else { dist(q, other) <= ro };
+                // Start at a rejected point so the kept arc isn't split across index 0
+                let start = (0..n).find(|&i| !keep(sample(i))).unwrap_or(0);
+                let mut arc = Vec::new();
+                for step in 0..=n {
+                    let q = sample(start + step);
+                    if keep(q) {
+                        arc.push(p(q.0, q.1));
+                    } else if arc.len() >= 2 {
+                        painter.add(Shape::line(std::mem::take(&mut arc), st));
+                    } else {
+                        arc.clear();
                     }
+                }
+                if arc.len() >= 2 {
+                    painter.add(Shape::line(arc, st));
                 }
             }
         }
@@ -125,12 +154,14 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(p(12.0, 16.5), w * 0.8, color);
         }
         Icon::File => {
-            line(vec![p(14.0, 3.0), p(6.0, 3.0), p(6.0, 21.0), p(18.0, 21.0), p(18.0, 7.0), p(14.0, 3.0), p(14.0, 7.0), p(18.0, 7.0)]);
-            line(vec![p(9.0, 12.5), p(15.0, 12.5)]);
-            line(vec![p(9.0, 16.0), p(15.0, 16.0)]);
+            // Separate closed page outline and inner fold corner to avoid acute-angle miter blobs
+            closed(vec![p(6.5, 3.0), p(13.5, 3.0), p(17.5, 7.0), p(17.5, 21.0), p(6.5, 21.0)]);
+            line(vec![p(13.5, 3.5), p(13.5, 7.0), p(17.0, 7.0)]);
+            line(vec![p(9.2, 12.5), p(14.8, 12.5)]);
+            line(vec![p(9.2, 16.0), p(13.2, 16.0)]);
         }
         Icon::Folder => {
-            line(vec![p(3.5, 6.0), p(9.5, 6.0), p(11.5, 8.5), p(20.5, 8.5), p(20.5, 19.0), p(3.5, 19.0), p(3.5, 6.0)]);
+            closed(vec![p(3.5, 6.0), p(9.5, 6.0), p(11.5, 8.5), p(20.5, 8.5), p(20.5, 19.0), p(3.5, 19.0)]);
         }
         Icon::Copy => {
             rect(8.5, 8.5, 20.0, 20.0, 2.0);
@@ -143,16 +174,18 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Refresh => {
             use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-            let n = 40;
-            let (a0, a1) = (0.70_f32, 5.76_f32);
-            let pts: Vec<Pos2> = (0..=n).map(|i| {
-                let a = a0 + (a1 - a0) * i as f32 / n as f32;
-                p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
-            }).collect();
+            let n = 36;
+            let (a0, a1) = (0.65_f32, 5.65_f32);
+            let pts: Vec<Pos2> = (0..=n)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * i as f32 / n as f32;
+                    p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+                })
+                .collect();
             line(pts);
             let (ex, ey) = (12.0 + 7.5 * a1.cos(), 12.0 + 7.5 * a1.sin());
             let dir = a1 + FRAC_PI_2;
-            let wing = 5.0_f32;
+            let wing = 3.6_f32;
             let (w1, w2) = (dir - 3.0 * FRAC_PI_4, dir + 3.0 * FRAC_PI_4);
             line(vec![
                 p(ex + wing * w1.cos(), ey + wing * w1.sin()),
@@ -181,7 +214,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(14.0, 6.5), p(19.5, 12.0), p(14.0, 17.5)]);
         }
         Icon::Bookmark => {
-            line(vec![p(6.5, 3.5), p(17.5, 3.5), p(17.5, 20.5), p(12.0, 16.0), p(6.5, 20.5), p(6.5, 3.5)]);
+            closed(vec![p(6.5, 3.5), p(17.5, 3.5), p(17.5, 20.5), p(12.0, 16.0), p(6.5, 20.5)]);
         }
         Icon::Wand => {
             line(vec![p(4.0, 20.0), p(14.5, 9.5)]);
@@ -220,7 +253,7 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(10.0, 18.5), p(10.8, 19.8), p(12.0, 20.2), p(13.2, 19.8), p(14.0, 18.5)]);
         }
         Icon::Edit => {
-            line(vec![p(16.0, 4.0), p(20.0, 8.0), p(9.0, 19.0), p(4.0, 20.0), p(5.0, 15.0), p(16.0, 4.0)]);
+            closed(vec![p(16.0, 4.0), p(20.0, 8.0), p(9.0, 19.0), p(4.0, 20.0), p(5.0, 15.0)]);
             line(vec![p(13.5, 6.5), p(17.5, 10.5)]);
         }
         Icon::Eye => {
@@ -243,27 +276,27 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(12.0, 4.5), p(12.0, 19.5)]);
         }
         Icon::Bug => {
-            rect(8.0, 7.5, 16.0, 19.5, 4.0);
-            line(vec![p(9.0, 4.5), p(10.5, 7.5)]);
-            line(vec![p(15.0, 4.5), p(13.5, 7.5)]);
-            line(vec![p(8.2, 11.0), p(15.8, 11.0)]);
-            line(vec![p(12.0, 11.0), p(12.0, 19.5)]);
-            line(vec![p(4.5, 9.5), p(8.0, 11.5)]);
-            line(vec![p(19.5, 9.5), p(16.0, 11.5)]);
-            line(vec![p(4.0, 14.5), p(8.0, 14.5)]);
-            line(vec![p(20.0, 14.5), p(16.0, 14.5)]);
-            line(vec![p(5.0, 19.5), p(8.2, 17.5)]);
-            line(vec![p(19.0, 19.5), p(15.8, 17.5)]);
+            // Airy Lucide-style bug silhouette so strokes stay distinct at 15-16pt
+            rect(8.0, 8.5, 16.0, 19.5, 4.0);
+            line(vec![p(9.5, 8.5), p(10.0, 6.2), p(14.0, 6.2), p(14.5, 8.5)]);
+            line(vec![p(9.2, 3.8), p(10.6, 6.2)]);
+            line(vec![p(14.8, 3.8), p(13.4, 6.2)]);
+            line(vec![p(12.0, 11.5), p(12.0, 19.2)]);
+            line(vec![p(4.6, 9.5), p(7.6, 11.2)]);
+            line(vec![p(19.4, 9.5), p(16.4, 11.2)]);
+            line(vec![p(4.0, 14.0), p(7.6, 14.0)]);
+            line(vec![p(20.0, 14.0), p(16.4, 14.0)]);
+            line(vec![p(4.8, 18.5), p(7.8, 17.0)]);
+            line(vec![p(19.2, 18.5), p(16.2, 17.0)]);
         }
         Icon::Zap => {
-            line(vec![
+            closed(vec![
                 p(13.5, 3.0),
                 p(5.5, 13.5),
                 p(12.0, 13.5),
                 p(10.5, 21.0),
                 p(18.5, 10.5),
                 p(12.0, 10.5),
-                p(13.5, 3.0),
             ]);
         }
         Icon::PanelRight => {
@@ -308,6 +341,7 @@ pub fn notify_button(ui: &mut egui::Ui, icon: Icon, tint: Color32, soft_bg: Colo
         ui.painter().circle_filled(c, 4.3, cutout);
         ui.painter().circle_filled(c, 2.8, dot_col);
     }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
@@ -351,23 +385,33 @@ pub fn window_button(ui: &mut egui::Ui, kind: WinCtl, tip: &str) -> Response {
         };
         ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
     }
-    // Windows 11 style: 1px lines, 10x10 glyphs
-    let c = rect.center();
-    let st = Stroke::new(1.0, color);
+    // Windows 11 style: pixel-snapped hairline strokes, 10x10 logical glyphs
     let painter = ui.painter();
-    let h = 5.0;
+    let ppp = painter.pixels_per_point().max(0.5);
+    let w = crate::theme::hairline(ppp);
+    let odd_px = ((w * ppp).round() as i32) % 2 == 1;
+    let st = Stroke::new(w, color);
+    let c = Pos2::new((rect.center().x * ppp).round() / ppp, (rect.center().y * ppp).round() / ppp);
+    let h = (5.0 * ppp).round().max(4.0) / ppp;
+    let off = (2.0 * ppp).round().max(2.0) / ppp;
     match kind {
         WinCtl::Minimize => {
-            painter.line_segment([Pos2::new(c.x - h, c.y + 0.5), Pos2::new(c.x + h, c.y + 0.5)], st);
+            let y = snap_coord(c.y, odd_px, ppp);
+            painter.line_segment([Pos2::new(c.x - h, y), Pos2::new(c.x + h, y)], st);
         }
         WinCtl::Maximize => {
-            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(2.0 * h)), CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            let sq = Rect::from_min_max(Pos2::new(c.x - h, c.y - h), Pos2::new(c.x + h, c.y + h));
+            painter.rect_stroke(sq, CornerRadius::same(1), st, egui::StrokeKind::Inside);
         }
         WinCtl::Restore => {
-            let front = Rect::from_min_size(Pos2::new(c.x - h, c.y - h + 2.0), Vec2::splat(2.0 * h - 2.0));
+            let front = Rect::from_min_max(Pos2::new(c.x - h, c.y - h + off), Pos2::new(c.x + h - off, c.y + h));
             painter.rect_stroke(front, CornerRadius::same(1), st, egui::StrokeKind::Inside);
-            // Back window: draw only the exposed top and right edges
-            let (x0, y0, x1, y1) = (c.x - h + 2.0, c.y - h, c.x + h, c.y + h - 2.0);
+            // Back window: draw only the exposed top and right edges, pixel-aligned to match Inside stroke
+            let half = w * 0.5;
+            let x0 = snap_coord(c.x - h + off + half, odd_px, ppp);
+            let y0 = snap_coord(c.y - h + half, odd_px, ppp);
+            let x1 = snap_coord(c.x + h - half, odd_px, ppp);
+            let y1 = snap_coord(c.y + h - off - half, odd_px, ppp);
             painter.add(Shape::line(vec![Pos2::new(x0, front.top()), Pos2::new(x0, y0), Pos2::new(x1, y0), Pos2::new(x1, y1), Pos2::new(front.right(), y1)], st));
         }
         WinCtl::Close => {
@@ -383,11 +427,19 @@ fn button_core(ui: &mut egui::Ui, id: Option<egui::Id>, icon: Icon, active: bool
     let resp = ui.interact(rect, id.unwrap_or(auto_id), Sense::click());
     let enabled = ui.is_enabled();
     let v = ui.visuals();
+    let r = CornerRadius::same(8);
     if active {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), v.selection.bg_fill);
+        let fill = if enabled && resp.hovered() {
+            v.selection.bg_fill.lerp_to_gamma(v.hyperlink_color, 0.14)
+        } else {
+            v.selection.bg_fill
+        };
+        ui.painter().rect_filled(rect, r, fill);
+        let hl = crate::theme::hairline(ui.ctx().pixels_per_point());
+        ui.painter().rect_stroke(rect, r, Stroke::new(hl, v.hyperlink_color.gamma_multiply(0.35)), egui::StrokeKind::Inside);
     } else if enabled && (resp.hovered() || resp.is_pointer_button_down_on()) {
         let fill = if resp.is_pointer_button_down_on() { v.widgets.active.weak_bg_fill } else { v.widgets.hovered.weak_bg_fill };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter().rect_filled(rect, r, fill);
     }
     let color = if !enabled {
         v.weak_text_color().gamma_multiply(0.5)
@@ -399,5 +451,6 @@ fn button_core(ui: &mut egui::Ui, id: Option<egui::Id>, icon: Icon, active: bool
         v.text_color()
     };
     paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(icon_size)), icon, color);
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }

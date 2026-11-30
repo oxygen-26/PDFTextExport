@@ -127,17 +127,37 @@ fn ico(sizes: &[u32]) -> Vec<u8> {
     out
 }
 
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/pdfium.dll");
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    fs::write(out.join("icon_64.rgba"), render(64)).unwrap();
+    // 128x128 runtime window icon stays sharp across 100%-250% DPI scaling
+    fs::write(out.join("icon_128.rgba"), render(128)).unwrap();
     let ico_path = out.join("app.ico");
-    fs::write(&ico_path, ico(&[256, 64, 48, 32, 16])).unwrap();
+    // Include exact Windows HiDPI sizes (100/125/150/175/200% for 16/32/48px slots)
+    fs::write(&ico_path, ico(&[256, 128, 96, 64, 48, 40, 32, 24, 20, 16])).unwrap();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon(ico_path.to_str().unwrap());
+        res.set_manifest(MANIFEST);
         res.set("FileDescription", "PDF Text Export");
         res.set("ProductName", "PDF Text Export");
         res.set("CompanyName", "PDF Text Export");

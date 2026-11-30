@@ -26,8 +26,8 @@ use windows::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, RedrawWindow, ScreenToCli
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetClientRect, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IsZoomed, SC_MOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_NCDESTROY,
-    WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
+    HTTOPLEFT, HTTOPRIGHT, IsZoomed, SC_MOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WM_DPICHANGED,
+    WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
 };
 
 const SUBCLASS_ID: usize = 0x5044_4654; // "PDFT"
@@ -73,6 +73,8 @@ static LAYOUT: Mutex<Layout> = Mutex::new(Layout { caption: None, holes: Vec::ne
 static MOVING: AtomicBool = AtomicBool::new(false);
 /// A position change was kept from winit during the current move loop
 static MOVED: AtomicBool = AtomicBool::new(false);
+/// A DPI or size change occurred during the move loop, so the next WM_PAINT must draw
+static NEEDS_PAINT: AtomicBool = AtomicBool::new(false);
 
 /// The subclass is in place; otherwise the app falls back to egui-driven drag and resize
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -179,9 +181,11 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             WM_SYSCOMMAND if (wp.0 & 0xFFF0) as u32 == SC_MOVE => {
                 MOVING.store(true, Ordering::Relaxed);
+                NEEDS_PAINT.store(false, Ordering::Relaxed);
                 // The whole modal move loop runs inside this call
                 let r = DefSubclassProc(hwnd, msg, wp, lp);
                 MOVING.store(false, Ordering::Relaxed);
+                NEEDS_PAINT.store(false, Ordering::Relaxed);
                 if MOVED.swap(false, Ordering::Relaxed) {
                     report_position(hwnd);
                 }
@@ -189,16 +193,25 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
                 return r;
             }
-            WM_WINDOWPOSCHANGED if MOVING.load(Ordering::Relaxed) => {
-                if let Some(pos) = (lp.0 as *const WINDOWPOS).as_ref()
-                    && pos.flags.contains(SWP_NOSIZE)
-                {
-                    MOVED.store(true, Ordering::Relaxed);
-                    return DefWindowProcW(hwnd, msg, wp, lp);
+            WM_DPICHANGED => {
+                if MOVING.load(Ordering::Relaxed) {
+                    NEEDS_PAINT.store(true, Ordering::Relaxed);
                 }
             }
-            // Validate without drawing: the moved window shows the same pixels
-            WM_PAINT if MOVING.load(Ordering::Relaxed) => return DefWindowProcW(hwnd, msg, wp, lp),
+            WM_WINDOWPOSCHANGED if MOVING.load(Ordering::Relaxed) => {
+                if let Some(pos) = (lp.0 as *const WINDOWPOS).as_ref() {
+                    if pos.flags.contains(SWP_NOSIZE) {
+                        MOVED.store(true, Ordering::Relaxed);
+                        return DefWindowProcW(hwnd, msg, wp, lp);
+                    }
+                    // Size changed (e.g. snapped or moved to another DPI monitor): let winit repaint
+                    NEEDS_PAINT.store(true, Ordering::Relaxed);
+                }
+            }
+            // Validate without drawing for pure position moves; allow drawing after a DPI/size change
+            WM_PAINT if MOVING.load(Ordering::Relaxed) && !NEEDS_PAINT.swap(false, Ordering::Relaxed) => {
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
             }
