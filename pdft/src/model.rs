@@ -72,6 +72,8 @@ pub enum FillKind {
     WordReplace,
     /// Word table cell; target is "table,row,col" (1-based)
     WordTable,
+    /// Word paragraph; target is "block" (1-based, replace) or "block+" (1-based, append)
+    WordPara,
     /// Append a paragraph to the end of the Word doc
     WordAppend,
 }
@@ -82,6 +84,7 @@ impl FillKind {
             FillKind::ExcelCell => tr("单元格"),
             FillKind::WordReplace => tr("文本替换"),
             FillKind::WordTable => tr("表格单元格"),
+            FillKind::WordPara => tr("指定段落"),
             FillKind::WordAppend => tr("末尾追加"),
         }
     }
@@ -90,6 +93,7 @@ impl FillKind {
             FillKind::ExcelCell => tr("如 Sheet1!B3 或 B3"),
             FillKind::WordReplace => tr("如 {{姓名}}"),
             FillKind::WordTable => tr("表格,行,列 如 1,2,3"),
+            FillKind::WordPara => tr("段落号 如 3 或 3+"),
             FillKind::WordAppend => tr("（无需填写）"),
         }
     }
@@ -106,6 +110,9 @@ pub struct Mapping {
     /// Optional extract regex for template reuse; uses group 1 if present
     #[serde(default)]
     pub rule: String,
+    /// Optional PDF source line keys (page, line_idx) for visual linking
+    #[serde(skip)]
+    pub source_lines: Vec<(usize, usize)>,
 }
 
 /// Saveable/loadable fill template
@@ -177,6 +184,20 @@ pub fn parse_table_target(s: &str) -> Option<(usize, usize, usize)> {
     Some((parts[0], parts[1], parts[2]))
 }
 
+/// Parse "3" -> (3, false) [replace] or "3+" -> (3, true) [append], 1-based block index
+pub fn parse_para_target(s: &str) -> Option<(usize, bool)> {
+    let t = s.trim();
+    let (num, append) = match t.strip_suffix('+') {
+        Some(rest) => (rest.trim(), true),
+        None => (t, false),
+    };
+    let idx: usize = num.parse().ok()?;
+    if idx == 0 {
+        return None;
+    }
+    Some((idx, append))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +209,9 @@ mod tests {
         assert_eq!(parse_excel_target("'表 1'!C5"), Some((Some("表 1".into()), (3, 5))));
         assert_eq!(parse_excel_target("'John''s Data'!C5"), Some((Some("John's Data".into()), (3, 5))));
         assert_eq!(parse_table_target("1，2，3"), Some((1, 2, 3)));
+        assert_eq!(parse_para_target("3"), Some((3, false)));
+        assert_eq!(parse_para_target(" 12+ "), Some((12, true)));
+        assert_eq!(parse_para_target("0"), None);
+        assert_eq!(parse_para_target("abc"), None);
     }
 }

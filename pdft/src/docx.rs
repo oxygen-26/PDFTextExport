@@ -1,6 +1,6 @@
 //! Word (.docx) preview and fill. Edits OOXML directly to keep formatting.
 use crate::i18n::{tr, trf};
-use crate::model::{FillKind, Mapping, TextLine, TextSource, parse_table_target};
+use crate::model::{FillKind, Mapping, TextLine, TextSource, parse_para_target, parse_table_target};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -672,6 +672,13 @@ impl WordDoc {
         }
         None
     }
+    pub fn para_text(&self, block_num: usize) -> Option<String> {
+        let bi = block_num.checked_sub(1)?;
+        match self.blocks.get(bi)? {
+            Block::Para { text, .. } => Some(text.clone()),
+            Block::Table(_) => None,
+        }
+    }
     /// Preview: the original value before writing; None if the target is invalid
     pub fn describe_old(&self, m: &Mapping) -> Option<String> {
         match m.kind {
@@ -682,6 +689,10 @@ impl WordDoc {
             FillKind::WordTable => {
                 let (t, r, c) = parse_table_target(&m.target)?;
                 self.table_cell(t, r, c).map(|s| if s.is_empty() { tr("（空）").into() } else { s })
+            }
+            FillKind::WordPara => {
+                let (idx, _) = parse_para_target(&m.target)?;
+                self.para_text(idx).map(|s| if s.is_empty() { tr("（空）").into() } else { s })
             }
             FillKind::WordAppend => Some(tr("（文末）").into()),
             FillKind::ExcelCell => None,
@@ -894,6 +905,43 @@ pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String,
     Ok(format!("{}{}{}", &xml[..ps], new_para, &xml[pe..]))
 }
 
+/// Append text to the end of an existing paragraph (0-based top-level body block index), preserving existing runs & formatting
+pub fn append_to_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(xml.to_string());
+    }
+    let blocks = blocks_ranges(xml);
+    let &(is_tbl, ps, pe) = blocks
+        .get(block_idx)
+        .ok_or_else(|| trf("文档中没有第 {} 个段落", &[&(block_idx + 1)]))?;
+    if is_tbl {
+        return Err(trf("第 {} 个块不是段落", &[&(block_idx + 1)]));
+    }
+    let gt = ps + xml[ps..pe].find('>').ok_or_else(|| trf("第 {} 个块不是段落", &[&(block_idx + 1)]))?;
+    let self_closing = gt > ps && xml.as_bytes()[gt - 1] == b'/';
+    if self_closing {
+        let open_tag = format!("{}>", xml[ps..gt - 1].trim_end());
+        let new_para = format!(
+            "{open_tag}<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            run_text_markup(value)
+        );
+        return Ok(format!("{}{}{}", &xml[..ps], new_para, &xml[pe..]));
+    }
+    let inner_start = (gt + 1).min(pe);
+    let (p_pr, after_ppr) = match direct_child_range(xml, "w:pPr", inner_start, pe) {
+        Some((s, e)) => (&xml[s..e], e),
+        None => ("", inner_start),
+    };
+    let r_pr = run_rpr(xml, p_pr, after_ppr, pe);
+    let close_tag = "</w:p>";
+    let insert_at = xml[ps..pe]
+        .rfind(close_tag)
+        .map(|rel| ps + rel)
+        .unwrap_or(pe);
+    let run = format!("<w:r>{r_pr}<w:t xml:space=\"preserve\">{}</w:t></w:r>", run_text_markup(value));
+    Ok(format!("{}{}{}", &xml[..insert_at], run, &xml[insert_at..]))
+}
+
 pub fn append_paragraphs(xml: &str, value: &str) -> String {
     let mut paras = String::new();
     for line in value.replace("\r\n", "\n").split('\n') {
@@ -974,10 +1022,10 @@ pub fn fill_with_edits(
             report.push(trf("✔ 已保存 {} 处文档编辑", &[&edit_count]));
         }
     }
-    // Tables first (rely on original structure), then replacements, then appends
+    // Tables and paragraph indices first (rely on original structure), then replacements, then appends
     let mut order: Vec<&Mapping> = mappings.iter().filter(|m| m.enabled).collect();
     order.sort_by_key(|m| match m.kind {
-        FillKind::WordTable => 0,
+        FillKind::WordTable | FillKind::WordPara => 0,
         FillKind::WordReplace => 1,
         _ => 2,
     });
@@ -1009,6 +1057,30 @@ pub fn fill_with_edits(
                         Ok(nx) => {
                             *x = nx;
                             report.push(trf("✔ 表格{} 第{}行第{}列", &[&t, &r, &c]));
+                        }
+                        Err(e) => report.push(format!("✘ {e}")),
+                    }
+                }
+            }
+            FillKind::WordPara => {
+                let Some((idx, append)) = parse_para_target(&m.target) else {
+                    report.push(trf("✘ 段落位置无效「{}」", &[&m.target]));
+                    continue;
+                };
+                if let Some((_, x)) = contents.iter_mut().find(|(n, _)| n == "word/document.xml") {
+                    let res = if append {
+                        append_to_paragraph(x, idx - 1, &m.value)
+                    } else {
+                        set_paragraph(x, idx - 1, &m.value)
+                    };
+                    match res {
+                        Ok(nx) => {
+                            *x = nx;
+                            report.push(if append {
+                                trf("✔ 段落 {} 追加", &[&idx])
+                            } else {
+                                trf("✔ 段落 {} 替换", &[&idx])
+                            });
                         }
                         Err(e) => report.push(format!("✘ {e}")),
                     }
@@ -1245,7 +1317,7 @@ mod tests {
         let rep = fill_with_edits(
             &src,
             &out,
-            &[Mapping { enabled: true, kind: FillKind::WordReplace, target: "{{who}}".into(), value: "World".into(), rule: String::new() }],
+            &[Mapping { enabled: true, kind: FillKind::WordReplace, target: "{{who}}".into(), value: "World".into(), rule: String::new(), source_lines: vec![] }],
             Some(&edits),
         )
         .unwrap();
@@ -1266,6 +1338,31 @@ mod tests {
         assert_eq!(rep2.len(), 1);
         let reloaded = load(&src).unwrap();
         assert!(matches!(&reloaded.blocks[0], Block::Para { text, .. } if text == "In-place {{name}}"));
+
+        // WordPara mapping: append ("1+") and replace ("1")
+        let out_para_app = dir.join("out_para_app.docx");
+        let rep_app = fill_with_edits(
+            &src,
+            &out_para_app,
+            &[Mapping { enabled: true, kind: FillKind::WordPara, target: "1+".into(), value: " OK".into(), rule: String::new(), source_lines: vec![] }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_app.len(), 1);
+        let loaded_app = load(&out_para_app).unwrap();
+        assert!(matches!(&loaded_app.blocks[0], Block::Para { text, .. } if text == "In-place {{name}} OK"));
+
+        let out_para_rep = dir.join("out_para_rep.docx");
+        let rep_rep = fill_with_edits(
+            &src,
+            &out_para_rep,
+            &[Mapping { enabled: true, kind: FillKind::WordPara, target: "1".into(), value: "Replaced".into(), rule: String::new(), source_lines: vec![] }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_rep.len(), 1);
+        let loaded_rep = load(&out_para_rep).unwrap();
+        assert!(matches!(&loaded_rep.blocks[0], Block::Para { text, .. } if text == "Replaced"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1315,6 +1412,12 @@ mod tests {
         let ppr_rpr = r#"<w:document><w:body><w:p><w:pPr><w:rPr><w:b/></w:rPr></w:pPr></w:p></w:body></w:document>"#;
         let out_ppr = set_paragraph(ppr_rpr, 0, "Bold").unwrap();
         assert!(out_ppr.contains("<w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Bold</w:t></w:r>"));
+
+        // append_to_paragraph preserves existing text & run formatting
+        let app_para = r#"<w:document><w:body><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Name: </w:t></w:r></w:p></w:body></w:document>"#;
+        let out_app = append_to_paragraph(app_para, 0, "Alice").unwrap();
+        assert_eq!(inner_text_flat(&out_app), "Name: Alice");
+        assert!(out_app.contains("<w:t>Name: </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Alice</w:t></w:r></w:p>"));
     }
 }
 
@@ -1323,7 +1426,7 @@ mod e2e {
     use super::*;
     use crate::model::{FillKind, Mapping};
     fn m(kind: FillKind, target: &str, value: &str) -> Mapping {
-        Mapping { enabled: true, kind, target: target.into(), value: value.into(), rule: String::new() }
+        Mapping { enabled: true, kind, target: target.into(), value: value.into(), rule: String::new(), source_lines: vec![] }
     }
     /// PDFT_SAMPLE_DIR/template.docx
     #[test]
