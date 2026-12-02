@@ -8,6 +8,8 @@ pub enum Icon {
     Close,
     ChevronLeft,
     ChevronRight,
+    ChevronUp,
+    ChevronDown,
     Plus,
     Minus,
     Trash,
@@ -82,6 +84,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronRight => {
             line(vec![p(9.5, 6.0), p(15.5, 12.0), p(9.5, 18.0)]);
+        }
+        Icon::ChevronUp => {
+            line(vec![p(6.0, 14.5), p(12.0, 8.5), p(18.0, 14.5)]);
+        }
+        Icon::ChevronDown => {
+            line(vec![p(6.0, 9.5), p(12.0, 15.5), p(18.0, 9.5)]);
         }
         Icon::Plus => {
             line(vec![p(12.0, 5.5), p(12.0, 18.5)]);
