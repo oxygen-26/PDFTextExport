@@ -211,6 +211,8 @@ static TABLE: &[[&str; 3]] = &[
     ["文字框", "Text boxes", "文字枠"],
     ["原生文字", "Native text", "埋め込みテキスト"],
     ["本页强制 OCR", "Force OCR on this page", "このページを強制 OCR"],
+    ["本页强制 OCR（右键：重新提取原生文字）", "Force OCR on this page (right-click: re-extract native text)", "このページを強制 OCR（右クリック：埋め込みテキストを再抽出）"],
+    ["本页重新提取（优先原生文字）", "Re-extract this page (prefer native text)", "このページを再抽出（埋め込みテキスト優先）"],
     ["正在渲染…", "Rendering…", "描画中…"],
     ["第 {} 页：{}", "Page {}: {}", "{} ページ：{}"],
     // ---- Target document
@@ -411,6 +413,7 @@ static TABLE: &[[&str; 3]] = &[
     ["最近使用", "Recent", "最近使用"],
     ["模板已载入：{}", "Template loaded: {}", "テンプレート読込完了：{}"],
     ["已自动套用模板：{}", "Template applied automatically: {}", "テンプレートを自動適用：{}"],
+    ["自动套用模板失败：{}", "Could not apply the template automatically: {}", "テンプレートの自動適用に失敗：{}"],
 ];
 
 #[cfg(test)]
@@ -455,6 +458,16 @@ mod tests {
     fn every_key_translated() {
         let sources = [
             include_str!("app.rs"),
+            include_str!("app/dialogs.rs"),
+            include_str!("app/helpers.rs"),
+            include_str!("app/layout.rs"),
+            include_str!("app/logic.rs"),
+            include_str!("app/mapping.rs"),
+            include_str!("app/pdf_view.rs"),
+            include_str!("app/target.rs"),
+            include_str!("app/text_panel.rs"),
+            include_str!("app/top_bar.rs"),
+            include_str!("app/widgets.rs"),
             include_str!("model.rs"),
             include_str!("docx.rs"),
             include_str!("xlsx.rs"),

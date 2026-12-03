@@ -38,8 +38,8 @@ struct Prefs {
     show_rules: bool,
     /// Most recently saved / loaded templates, newest first
     recent_templates: Vec<PathBuf>,
-    /// Target document path -> template last used with it (auto-applied on open)
-    target_templates: HashMap<String, PathBuf>,
+    /// Target document path -> template last used with it (auto-applied on open), oldest first
+    target_templates: indexmap::IndexMap<String, PathBuf>,
 }
 
 impl Default for Prefs {
@@ -57,7 +57,7 @@ impl Default for Prefs {
             show_text_panel: true,
             show_rules: false,
             recent_templates: Vec::new(),
-            target_templates: HashMap::new(),
+            target_templates: indexmap::IndexMap::new(),
         }
     }
 }
@@ -347,6 +347,8 @@ pub struct App {
     licenses_selected: usize,
     licenses_query: String,
     pending_rules: bool,
+    /// A rule cell had focus last frame: keep the rule column shown (not persisted)
+    rule_editing: bool,
     updater: crate::update::Updater,
     /// Input time of the current frame, for toasts raised outside a ctx-aware call
     frame_now: f64,
@@ -500,6 +502,7 @@ mod tests {
             licenses_selected: 0,
             licenses_query: String::new(),
             pending_rules: false,
+            rule_editing: false,
             updater: crate::update::Updater::new(),
             frame_now: 0.0,
         };

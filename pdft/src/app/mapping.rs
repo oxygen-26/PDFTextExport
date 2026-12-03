@@ -160,7 +160,7 @@ impl App {
         let mut jump_to_target: Option<String> = None;
         // Excel has a single mapping kind, so its type column carries no information
         let show_kind = excel != Some(true);
-        let show_rule = self.prefs.show_rules || self.mappings.iter().any(|m| !m.rule.trim().is_empty());
+        let show_rule = self.prefs.show_rules || self.rule_editing || self.mappings.iter().any(|m| !m.rule.trim().is_empty());
         let mut rule_focused = false;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let avail = ui.available_width();
@@ -338,9 +338,7 @@ impl App {
             });
         });
         // Keep the rule column while a rule is being edited, even after its last rule is emptied
-        if rule_focused {
-            self.prefs.show_rules = true;
-        }
+        self.rule_editing = rule_focused;
         if let Some(tgt) = jump_to_target
             && let Some(Target::Excel { doc, sheet, .. }) = &mut self.target
             && let Some((s, _, _)) = doc.resolve(&tgt, *sheet)

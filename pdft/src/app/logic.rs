@@ -73,6 +73,7 @@ impl App {
             licenses_selected: 0,
             licenses_query: String::new(),
             pending_rules: false,
+            rule_editing: false,
             updater: crate::update::Updater::new(),
             frame_now: 0.0,
         };
@@ -148,7 +149,7 @@ impl App {
         {
             if !tp.is_file() {
                 // The paired template is gone: forget the pairing
-                self.prefs.target_templates.remove(&key);
+                self.prefs.target_templates.shift_remove(&key);
             } else {
                 match self.load_template(&tp) {
                     Ok(()) => self.toast(trf("已自动套用模板：{}", &[&file_name(&tp)]), false, self.frame_now),
@@ -242,6 +243,7 @@ impl App {
                 }
                 Evt::NeedPassword { path, wrong } => {
                     self.processing = false;
+                    self.flush_pending_rules(now);
                     self.password = Some((path, String::new(), wrong, true));
                 }
                 Evt::Page { doc_id, page, lines, ocr_lang, note } => {
@@ -287,20 +289,26 @@ impl App {
                 Evt::Finished { doc_id } => {
                     if doc_id == self.doc_id {
                         self.processing = false;
-                        if self.pending_rules {
-                            self.pending_rules = false;
-                            let n = self.apply_rules();
-                            if n > 0 {
-                                self.toast(trf("已按模板规则自动提取 {} 项", &[&n]), false, now);
-                            }
-                        }
+                        self.flush_pending_rules(now);
                     }
                 }
                 Evt::Error(e) => {
                     self.processing = false;
+                    self.flush_pending_rules(now);
                     self.toast(e, true, now);
                 }
             }
+        }
+    }
+
+    /// Run template rules deferred while extraction was in flight, on whatever text is loaded now
+    fn flush_pending_rules(&mut self, now: f64) {
+        if !std::mem::take(&mut self.pending_rules) || self.pages.is_empty() {
+            return;
+        }
+        let n = self.apply_rules();
+        if n > 0 {
+            self.toast(trf("已按模板规则自动提取 {} 项", &[&n]), false, now);
         }
     }
 
@@ -795,12 +803,23 @@ impl App {
     /// Track a template in the recent list and pair it with the open target document
     pub(super) fn remember_template(&mut self, p: &Path) {
         const MAX_RECENT: usize = 8;
+        const MAX_PAIRINGS: usize = 200;
         let key = template_key(p);
         self.prefs.recent_templates.retain(|r| template_key(r) != key);
         self.prefs.recent_templates.insert(0, p.to_path_buf());
         self.prefs.recent_templates.truncate(MAX_RECENT);
         if let Some(t) = &self.target {
-            self.prefs.target_templates.insert(template_key(t.path()), p.to_path_buf());
+            let pairs = &mut self.prefs.target_templates;
+            let tk = template_key(t.path());
+            // Re-insert at the end so the map stays ordered by last use, then evict the oldest
+            pairs.shift_remove(&tk);
+            pairs.insert(tk, p.to_path_buf());
+            if pairs.len() > MAX_PAIRINGS {
+                pairs.retain(|_, tp| tp.is_file());
+            }
+            while pairs.len() > MAX_PAIRINGS {
+                pairs.shift_remove_index(0);
+            }
         }
     }
 
