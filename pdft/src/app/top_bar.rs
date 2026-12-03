@@ -21,52 +21,16 @@ impl App {
         }
         let mut holes: Vec<Rect> = Vec::with_capacity(2);
         let before = self.prefs.ocr.clone();
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            // Logo
-            let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            ui.painter().rect_filled(logo, CornerRadius::same(7), p.accent);
-            icons::paint(ui.painter(), logo.shrink(5.0), Icon::File, Color32::WHITE);
-            ui.add_space(2.0);
-            let ppp = ui.ctx().pixels_per_point();
-            ui.label(RichText::new("PDF Text Export").strong().size(theme::snap_font(14.5, ppp)).color(ui.visuals().strong_text_color()));
-            ui.add_space(14.0);
-            let has_pdf = !self.pages.is_empty();
-            // View tabs only matter once something is open (the welcome screen has none)
-            if has_pdf || self.target.is_some() {
-                let target_label = tr("目标文档");
-                let split_label = tr("双栏");
-                let tabs_left = ui.cursor().left();
-                segmented(
-                    ui,
-                    "center_tab",
-                    &mut self.tab,
-                    &[
-                        (CenterTab::Pdf, Some(Icon::File), "PDF"),
-                        (CenterTab::Split, Some(Icon::Columns), split_label),
-                        (CenterTab::Target, Some(Icon::Table), target_label),
-                    ],
-                    false,
-                    dark,
-                );
-                holes.push(Rect::from_x_y_ranges(tabs_left..=ui.cursor().left(), bar.y_range()));
-            }
-            if self.processing {
-                let bar_w = if ui.available_width() < 620.0 { 52.0 } else { 88.0 };
-                ui.add_space(8.0);
-                let done = self.pages.iter().filter(|p| p.done).count();
-                let total = self.pages.len().max(1);
-                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
-                let (track, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), Sense::hover());
-                ui.painter().rect_filled(track, CornerRadius::same(3), p.track);
-                if frac > 0.0 {
-                    let fill_rect = Rect::from_min_size(track.min, egui::vec2((track.width() * frac).max(6.0), track.height()));
-                    ui.painter().rect_filled(fill_rect, CornerRadius::same(3), p.accent);
-                }
-                ui.add_space(2.0);
-                ui.label(RichText::new(format!("{done}/{total}")).small().color(p.muted));
-            }
+        let full = ui.max_rect();
+        let has_pdf = !self.pages.is_empty();
+        // The welcome screen has its own open cards, view tabs and file name only matter after
+        let welcome = !has_pdf && self.target.is_none();
+        let ppp = ui.ctx().pixels_per_point();
 
-            let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // 1. Right: actions, toolbar icons and window controls (laid out first so the
+        //    centered tabs and the file name know how much room is left)
+        let right = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(full).layout(Layout::right_to_left(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 if icons::window_button(ui, WinCtl::Close, tr("关闭")).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -113,31 +77,103 @@ impl App {
                     }
                     _ => {}
                 }
-                ui.add_space(6.0);
-                vdivider(ui);
-                ui.add_space(6.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if button(ui, Some(Icon::Table), "Word / Excel", Btn::Secondary, dark).on_hover_text(tr("打开 Word / Excel")).clicked() {
-                    if let Some(f) = self.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
-                        if let Err(e) = self.open_target(f) {
-                            self.toast(e, true, now);
+                if !welcome {
+                    ui.add_space(6.0);
+                    vdivider(ui);
+                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if button(ui, Some(Icon::Table), "Word / Excel", Btn::Secondary, dark).on_hover_text(tr("打开 Word / Excel")).clicked() {
+                        if let Some(f) = self.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
+                            if let Err(e) = self.open_target(f) {
+                                self.toast(e, true, now);
+                            }
+                        }
+                    }
+                    // Primary only while no PDF is loaded; afterwards it is just "open another"
+                    let kind = if has_pdf { Btn::Secondary } else { Btn::Primary };
+                    if button(ui, Some(Icon::Folder), tr("打开 PDF"), kind, dark).on_hover_text("Ctrl+O").clicked() {
+                        if let Some(f) = self.dialog().add_filter("PDF", &["pdf"]).pick_file() {
+                            self.open_pdf(f, None);
                         }
                     }
                 }
-                if button(ui, Some(Icon::Folder), tr("打开 PDF"), Btn::Primary, dark).on_hover_text("Ctrl+O").clicked() {
-                    if let Some(f) = self.dialog().add_filter("PDF", &["pdf"]).pick_file() {
-                        self.open_pdf(f, None);
-                    }
+                ui.min_rect()
+            })
+            .inner;
+        holes.push(right);
+
+        // 2. Left: logo
+        let logo_size = 26.0;
+        let logo = Rect::from_center_size(egui::pos2(full.left() + logo_size / 2.0, full.center().y), Vec2::splat(logo_size));
+        ui.painter().rect_filled(logo, CornerRadius::same(7), p.accent);
+        icons::paint(ui.painter(), logo.shrink(5.0), Icon::File, Color32::WHITE);
+        let left_x = logo.right() + 10.0;
+        let right_x = right.left() - 12.0;
+
+        // 3. View tabs, centered on the window when there is room, else right after the file name area
+        let mut name_right = right_x;
+        if !welcome {
+            let width_id = ui.scope_id().with("tabs_width");
+            let tabs_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(260.0);
+            let win_center = ui.ctx().content_rect().center().x;
+            // Keep at least some room for the file name on the left before centering wins
+            let min_left = left_x + if self.pdf_path.is_some() { 160.0 } else { 0.0 };
+            let tabs_left = (win_center - tabs_w / 2.0).max(min_left).min(right_x - tabs_w).max(left_x);
+            let tabs_rect = Rect::from_x_y_ranges(tabs_left..=tabs_left + tabs_w, full.y_range());
+            let drawn = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(tabs_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    let target_label = tr("目标文档");
+                    let split_label = tr("双栏");
+                    segmented(
+                        ui,
+                        "center_tab",
+                        &mut self.tab,
+                        &[
+                            (CenterTab::Pdf, Some(Icon::File), "PDF"),
+                            (CenterTab::Split, Some(Icon::Columns), split_label),
+                            (CenterTab::Target, Some(Icon::Table), target_label),
+                        ],
+                        false,
+                        dark,
+                    );
+                    ui.min_rect()
+                })
+                .inner;
+            if (drawn.width() - tabs_w).abs() > 0.5 {
+                // Labels changed width (first frame, language switch): re-center next frame
+                ui.ctx().data_mut(|d| d.insert_temp(width_id, drawn.width()));
+                ui.ctx().request_repaint();
+            }
+            holes.push(Rect::from_x_y_ranges(drawn.x_range(), full.y_range()));
+            name_right = tabs_left - 16.0;
+        }
+
+        // 4. File name (document title) and OCR progress between the logo and the tabs
+        let name_rect = Rect::from_x_y_ranges(left_x..=name_right.max(left_x), full.y_range());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            let progress_w = if self.processing { 108.0 } else { 0.0 };
+            if let Some(path) = &self.pdf_path {
+                // Not a hole: the name stays part of the draggable caption
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - progress_w).max(0.0));
+                    let name = RichText::new(file_name(path)).size(theme::snap_font(13.5, ppp)).color(ui.visuals().strong_text_color());
+                    ui.add(egui::Label::new(name).truncate().selectable(false));
+                });
+            }
+            if self.processing {
+                ui.add_space(10.0);
+                let done = self.pages.iter().filter(|p| p.done).count();
+                let total = self.pages.len().max(1);
+                let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                let (track, _) = ui.allocate_exact_size(egui::vec2(56.0, 6.0), Sense::hover());
+                ui.painter().rect_filled(track, CornerRadius::same(3), p.track);
+                if frac > 0.0 {
+                    let fill_rect = Rect::from_min_size(track.min, egui::vec2((track.width() * frac).max(6.0), track.height()));
+                    ui.painter().rect_filled(fill_rect, CornerRadius::same(3), p.accent);
                 }
-                // Only the buttons block dragging; the (possibly wide) file name stays draggable
-                let controls = ui.min_rect();
-                if let Some(path) = &self.pdf_path {
-                    ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(file_name(path)).color(p.muted)).truncate().selectable(false));
-                }
-                controls
-            });
-            holes.push(right.inner);
+                ui.add_space(2.0);
+                ui.label(RichText::new(format!("{done}/{total}")).small().color(p.muted));
+            }
         });
         self.caption = (bar, holes);
         if self.prefs.ocr != before && !self.pages.is_empty() {
