@@ -683,7 +683,7 @@ fn button(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, kind: Btn, dark: bo
     };
     let text_col = if enabled { base_text_col } else { base_text_col.gamma_multiply(0.45) };
     let galley = ui.painter().layout_no_wrap(text.to_string(), theme::font(13.0, ppp), text_col);
-    let icon_w = if icon.is_some() { 15.0 + 6.0 } else { 0.0 };
+    let icon_w = if icon.is_some() { 16.0 + 6.0 } else { 0.0 };
     let w = galley.size().x + icon_w + 24.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), Sense::click());
     let hot = enabled && resp.hovered();
@@ -725,7 +725,7 @@ fn button(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, kind: Btn, dark: bo
     }
     let mut x = rect.left() + 12.0;
     if let Some(ic) = icon {
-        icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(x + 7.5, rect.center().y), Vec2::splat(15.0)), ic, icon_col);
+        icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(x + 8.0, rect.center().y), Vec2::splat(16.0)), ic, icon_col);
         x += icon_w;
     }
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, text_col);
@@ -2317,7 +2317,7 @@ impl App {
                                     }
                                 }
                             }
-                            if button(ui, Some(Icon::File), tr("开源许可"), Btn::Secondary, dark).clicked() {
+                            if button(ui, Some(Icon::License), tr("开源许可"), Btn::Secondary, dark).clicked() {
                                 self.licenses_dialog = true;
                                 ui.close();
                             }
@@ -5072,7 +5072,7 @@ impl App {
             ui.horizontal(|ui| {
                 let (ic_r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 ui.painter().rect_filled(ic_r, CornerRadius::same(8), p.accent_soft);
-                icons::paint(ui.painter(), ic_r.shrink(6.0), Icon::File, p.accent);
+                icons::paint(ui.painter(), ic_r.shrink(6.0), Icon::License, p.accent);
                 ui.add_space(2.0);
                 ui.heading(tr("开源许可"));
                 badge(ui, &entries.len().to_string(), p.muted);

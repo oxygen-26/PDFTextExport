@@ -36,6 +36,7 @@ pub enum Icon {
     Bug,
     Zap,
     PanelRight,
+    License,
 }
 
 #[inline]
@@ -173,25 +174,19 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(4.5, 15.5), p(4.5, 19.5), p(19.5, 19.5), p(19.5, 15.5)]);
         }
         Icon::Refresh => {
-            use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-            let n = 36;
-            let (a0, a1) = (0.65_f32, 5.65_f32);
-            let pts: Vec<Pos2> = (0..=n)
+            // Lucide rotate-cw: near-full arc flowing into a right-angle corner arrowhead (reads clearly at 15pt)
+            let (cx, cy, r) = (12.0_f32, 12.5_f32, 8.0_f32);
+            let n = 40;
+            let (a0, a1) = (0.0_f32, 5.5_f32);
+            let mut pts: Vec<Pos2> = (0..=n)
                 .map(|i| {
                     let a = a0 + (a1 - a0) * i as f32 / n as f32;
-                    p(12.0 + 7.5 * a.cos(), 12.0 + 7.5 * a.sin())
+                    p(cx + r * a.cos(), cy + r * a.sin())
                 })
                 .collect();
+            pts.push(p(20.0, 8.5));
             line(pts);
-            let (ex, ey) = (12.0 + 7.5 * a1.cos(), 12.0 + 7.5 * a1.sin());
-            let dir = a1 + FRAC_PI_2;
-            let wing = 3.6_f32;
-            let (w1, w2) = (dir - 3.0 * FRAC_PI_4, dir + 3.0 * FRAC_PI_4);
-            line(vec![
-                p(ex + wing * w1.cos(), ey + wing * w1.sin()),
-                p(ex, ey),
-                p(ex + wing * w2.cos(), ey + wing * w2.sin()),
-            ]);
+            line(vec![p(20.0, 3.5), p(20.0, 8.5), p(15.0, 8.5)]);
         }
         Icon::Scan => {
             line(vec![p(4.0, 9.0), p(4.0, 4.0), p(9.0, 4.0)]);
@@ -276,18 +271,24 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(12.0, 4.5), p(12.0, 19.5)]);
         }
         Icon::Bug => {
-            // Airy Lucide-style bug silhouette so strokes stay distinct at 15-16pt
-            rect(8.0, 8.5, 16.0, 19.5, 4.0);
-            line(vec![p(9.5, 8.5), p(10.0, 6.2), p(14.0, 6.2), p(14.5, 8.5)]);
-            line(vec![p(9.2, 3.8), p(10.6, 6.2)]);
-            line(vec![p(14.8, 3.8), p(13.4, 6.2)]);
-            line(vec![p(12.0, 11.5), p(12.0, 19.2)]);
-            line(vec![p(4.6, 9.5), p(7.6, 11.2)]);
-            line(vec![p(19.4, 9.5), p(16.4, 11.2)]);
-            line(vec![p(4.0, 14.0), p(7.6, 14.0)]);
-            line(vec![p(20.0, 14.0), p(16.4, 14.0)]);
-            line(vec![p(4.8, 18.5), p(7.8, 17.0)]);
-            line(vec![p(19.2, 18.5), p(16.2, 17.0)]);
+            // Simplified beetle: round head + oval shell + 2 legs per side, so it stays legible at 15pt
+            use std::f32::consts::PI;
+            // Head: upper half-circle sitting on the shell
+            let head: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = PI + PI * i as f32 / 16.0;
+                    p(12.0 + 3.2 * a.cos(), 8.6 + 3.0 * a.sin())
+                })
+                .collect();
+            line(head);
+            rect(7.0, 8.6, 17.0, 20.5, 5.0);
+            line(vec![p(12.0, 11.5), p(12.0, 20.0)]);
+            line(vec![p(9.4, 3.3), p(10.6, 5.9)]);
+            line(vec![p(14.6, 3.3), p(13.4, 5.9)]);
+            line(vec![p(3.5, 11.5), p(7.0, 12.8)]);
+            line(vec![p(20.5, 11.5), p(17.0, 12.8)]);
+            line(vec![p(3.5, 18.5), p(7.2, 16.8)]);
+            line(vec![p(20.5, 18.5), p(16.8, 16.8)]);
         }
         Icon::Zap => {
             closed(vec![
@@ -302,6 +303,14 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::PanelRight => {
             rect(3.5, 4.5, 20.5, 19.5, 2.0);
             line(vec![p(15.0, 4.5), p(15.0, 19.5)]);
+        }
+        Icon::License => {
+            // Certificate: page with text lines, its corner opened up for a ribboned seal
+            line(vec![p(19.0, 10.0), p(19.0, 3.5), p(5.0, 3.5), p(5.0, 20.0), p(11.0, 20.0)]);
+            line(vec![p(8.5, 7.5), p(15.5, 7.5)]);
+            line(vec![p(8.5, 11.0), p(11.5, 11.0)]);
+            circle(p(15.5, 14.5), 3.0);
+            line(vec![p(13.8, 17.0), p(13.2, 21.5), p(15.5, 20.2), p(17.8, 21.5), p(17.2, 17.0)]);
         }
     }
 }
