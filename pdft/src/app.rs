@@ -34,6 +34,12 @@ struct Prefs {
     split_ratio: f32,
     /// Whether the right-side extracted text panel is visible
     show_text_panel: bool,
+    /// Always show the regex rule column in the mapping table
+    show_rules: bool,
+    /// Most recently saved / loaded templates, newest first
+    recent_templates: Vec<PathBuf>,
+    /// Target document path -> template last used with it (auto-applied on open)
+    target_templates: HashMap<String, PathBuf>,
 }
 
 impl Default for Prefs {
@@ -49,6 +55,9 @@ impl Default for Prefs {
             auto_update: true,
             split_ratio: 0.5,
             show_text_panel: true,
+            show_rules: false,
+            recent_templates: Vec::new(),
+            target_templates: HashMap::new(),
         }
     }
 }
@@ -195,14 +204,6 @@ enum CenterTab {
 enum WordMode {
     Edit,
     Preview,
-    Split,
-}
-
-#[derive(PartialEq, Clone, Copy)]
-enum SelectionMode {
-    Edit,
-    Preview,
-    Split,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -264,6 +265,8 @@ struct Toast {
     text: String,
     err: bool,
     until: f64,
+    /// Written file: the toast offers "open file" / "open folder"
+    out: Option<PathBuf>,
 }
 
 struct Report {
@@ -298,8 +301,6 @@ pub struct App {
     selected: BTreeSet<(usize, usize)>,
     selection_text: String,
     selection_dirty: bool,
-    selection_mode: SelectionMode,
-    selection_expanded: bool,
     focus_selection_edit: bool,
     anchor: Option<usize>,
     filter: String,
@@ -347,12 +348,19 @@ pub struct App {
     licenses_query: String,
     pending_rules: bool,
     updater: crate::update::Updater,
+    /// Input time of the current frame, for toasts raised outside a ctx-aware call
+    frame_now: f64,
 }
 
 // ---------------------------------------------------------------- Helpers
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+}
+
+/// Case-insensitive (Windows) key for per-document preferences
+fn template_key(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
 }
 
 fn ext_of(p: &Path) -> String {
@@ -1072,8 +1080,6 @@ impl App {
             selected: BTreeSet::new(),
             selection_text: String::new(),
             selection_dirty: false,
-            selection_mode: SelectionMode::Split,
-            selection_expanded: true,
             focus_selection_edit: false,
             anchor: None,
             filter: String::new(),
@@ -1091,7 +1097,7 @@ impl App {
             word_table_heights: HashMap::new(),
             word_prev_table_heights: HashMap::new(),
             word_doc_gen: 0,
-            word_mode: WordMode::Split,
+            word_mode: WordMode::Preview,
             word_focus: None,
             word_cursor_char: 0,
             word_focus_req: None,
@@ -1118,6 +1124,7 @@ impl App {
             licenses_query: String::new(),
             pending_rules: false,
             updater: crate::update::Updater::new(),
+            frame_now: 0.0,
         };
         crate::update::cleanup();
         // Dev builds would always see the published release as "newer"
@@ -1132,7 +1139,12 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>, err: bool, now: f64) {
-        self.toasts.push(Toast { text: text.into(), err, until: now + if err { 6.0 } else { 3.5 } });
+        self.toasts.push(Toast { text: text.into(), err, until: now + if err { 6.0 } else { 3.5 }, out: None });
+    }
+
+    /// Success toast for a written file, with "open file" / "open folder" actions
+    fn toast_file(&mut self, text: String, out: PathBuf, now: f64) {
+        self.toasts.push(Toast { text, err: false, until: now + 8.0, out: Some(out) });
     }
 
     fn now(ctx: &egui::Context) -> f64 {
@@ -1153,16 +1165,20 @@ impl App {
 
     // ------------------------------------------------ File open
 
+    /// Open a PDF, target document or template by extension; errors become toasts
     fn open_any(&mut self, p: PathBuf) {
-        match ext_of(&p).as_str() {
-            "pdf" => self.open_pdf(p, None),
-            "docx" | "xlsx" | "xlsm" => {
-                let _ = self.open_target(p);
+        let now = self.frame_now;
+        let r = match ext_of(&p).as_str() {
+            "pdf" => {
+                self.open_pdf(p, None);
+                Ok(())
             }
-            "json" => {
-                let _ = self.load_template(&p);
-            }
-            _ => {}
+            "docx" | "xlsx" | "xlsm" => self.open_target(p),
+            "json" => self.load_template(&p),
+            _ => Err(trf("不支持的文件：{}", &[&(file_name(&p))])),
+        };
+        if let Err(e) = r {
+            self.toast(e, true, now);
         }
     }
 
@@ -1173,15 +1189,25 @@ impl App {
         self.processing = true;
     }
 
+    /// Open a target document; with no mappings yet, re-apply the template last used with it
     fn open_target(&mut self, p: PathBuf) -> Result<(), String> {
-        self.remember_dir(&p);
-        let t = match ext_of(&p).as_str() {
-            "docx" => Target::Word { doc: docx::load(&p)?, path: p },
-            "xlsx" | "xlsm" => Target::Excel { doc: xlsx::load(&p)?, path: p, sheet: 0 },
-            _ => return Err(tr("仅支持 .docx / .xlsx / .xlsm").into()),
-        };
-        // Adjust mapping kinds when the document type changes
-        let excel = t.is_excel();
+        self.load_target(p)?;
+        if self.mappings.is_empty()
+            && let Some(key) = self.target.as_ref().map(|t| template_key(t.path()))
+            && let Some(tp) = self.prefs.target_templates.get(&key).cloned()
+        {
+            if tp.is_file() && self.load_template(&tp).is_ok() {
+                self.toast(trf("已自动套用模板：{}", &[&file_name(&tp)]), false, self.frame_now);
+            } else {
+                self.prefs.target_templates.remove(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Mapping kinds must match the open document type (Excel cells vs Word positions)
+    fn normalize_mapping_kinds(&mut self) {
+        let Some(excel) = self.target.as_ref().map(|t| t.is_excel()) else { return };
         for m in &mut self.mappings {
             if excel && m.kind != FillKind::ExcelCell {
                 m.kind = FillKind::ExcelCell;
@@ -1191,6 +1217,15 @@ impl App {
                 m.target.clear();
             }
         }
+    }
+
+    fn load_target(&mut self, p: PathBuf) -> Result<(), String> {
+        self.remember_dir(&p);
+        let t = match ext_of(&p).as_str() {
+            "docx" => Target::Word { doc: docx::load(&p)?, path: p },
+            "xlsx" | "xlsm" => Target::Excel { doc: xlsx::load(&p)?, path: p, sheet: 0 },
+            _ => return Err(tr("仅支持 .docx / .xlsx / .xlsm").into()),
+        };
         self.word_heights.clear();
         self.word_edit_heights.clear();
         self.word_table_heights.clear();
@@ -1201,13 +1236,10 @@ impl App {
         self.word_cursor_char = 0;
         self.word_focus_req = first_word_focus(&t);
         self.pending_target = None;
-        let is_word = matches!(t, Target::Word { .. });
         self.target = Some(t);
+        self.normalize_mapping_kinds();
         if !self.pages.is_empty() {
             self.tab = CenterTab::Split;
-            if is_word && self.word_mode == WordMode::Split {
-                self.word_mode = WordMode::Preview;
-            }
         } else if self.tab != CenterTab::Split {
             self.tab = CenterTab::Target;
         }
@@ -1218,7 +1250,7 @@ impl App {
         if let Some(t) = &self.target {
             let p = t.path().to_path_buf();
             let sheet = if let Target::Excel { sheet, .. } = t { *sheet } else { 0 };
-            if self.open_target(p).is_ok() {
+            if self.load_target(p).is_ok() {
                 if let Some(Target::Excel { sheet: s, doc, .. }) = &mut self.target {
                     *s = sheet.min(doc.sheets.len().saturating_sub(1));
                 }
@@ -1249,9 +1281,6 @@ impl App {
                     }
                     if self.target.is_some() {
                         self.tab = CenterTab::Split;
-                        if matches!(&self.target, Some(Target::Word { .. })) && self.word_mode == WordMode::Split {
-                            self.word_mode = WordMode::Preview;
-                        }
                     } else if self.tab != CenterTab::Split {
                         self.tab = CenterTab::Pdf;
                     }
@@ -1270,7 +1299,7 @@ impl App {
                         ps.done = true;
                         ps.ocr_lang = ocr_lang;
                         if let Some(n) = &note {
-                            self.toasts.push(Toast { text: trf("第 {} 页：{}", &[&(page + 1), &n]), err: true, until: now + 6.0 });
+                            self.toasts.push(Toast { text: trf("第 {} 页：{}", &[&(page + 1), &n]), err: true, until: now + 6.0, out: None });
                         }
                         ps.note = note;
                     }
@@ -1323,22 +1352,8 @@ impl App {
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        let now = Self::now(ctx);
         for p in dropped {
-            match ext_of(&p).as_str() {
-                "pdf" => self.open_pdf(p, None),
-                "docx" | "xlsx" | "xlsm" => {
-                    if let Err(e) = self.open_target(p) {
-                        self.toast(e, true, now);
-                    }
-                }
-                "json" => {
-                    if let Err(e) = self.load_template(&p) {
-                        self.toast(e, true, now);
-                    }
-                }
-                _ => self.toast(trf("不支持的文件：{}", &[&(file_name(&p))]), true, now),
-            }
+            self.open_any(p);
         }
     }
 
@@ -1798,7 +1813,10 @@ impl App {
             mappings: self.mappings.clone(),
         };
         match serde_json::to_string_pretty(&t).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
-            Ok(_) => self.toast(trf("模板已保存：{}", &[&(file_name(&p))]), false, now),
+            Ok(_) => {
+                self.remember_template(&p);
+                self.toast(trf("模板已保存：{}", &[&(file_name(&p))]), false, now)
+            }
             Err(e) => self.toast(trf("保存模板失败：{}", &[&e]), true, now),
         }
     }
@@ -1808,10 +1826,25 @@ impl App {
         let t: Template = serde_json::from_str(&s).map_err(|e| trf("模板格式错误：{}", &[&e]))?;
         self.mappings = t.mappings;
         self.active = None;
+        self.pending_target = None;
+        self.normalize_mapping_kinds();
         if !self.pages.is_empty() {
             self.apply_rules();
         }
+        self.remember_template(p);
         Ok(())
+    }
+
+    /// Track a template in the recent list and pair it with the open target document
+    fn remember_template(&mut self, p: &Path) {
+        const MAX_RECENT: usize = 8;
+        let key = template_key(p);
+        self.prefs.recent_templates.retain(|r| template_key(r) != key);
+        self.prefs.recent_templates.insert(0, p.to_path_buf());
+        self.prefs.recent_templates.truncate(MAX_RECENT);
+        if let Some(t) = &self.target {
+            self.prefs.target_templates.insert(template_key(t.path()), p.to_path_buf());
+        }
     }
 
     fn ready_mapping_count(&self) -> usize {
@@ -1861,8 +1894,14 @@ impl App {
             Ok(mut lines) => {
                 let ok = lines.iter().filter(|l| l.starts_with('✔')).count();
                 let total = lines.len();
-                lines.insert(0, trf("输出文件：{}", &[&out.display()]));
-                self.report = Some(Report { title: trf("写入完成：成功 {} / {} 条", &[&ok, &total]), lines, out: Some(out.clone()) });
+                let title = trf("写入完成：成功 {} / {} 条", &[&ok, &total]);
+                if ok == total {
+                    // Everything written: a toast with file actions, no dialog to dismiss
+                    self.toast_file(format!("{title}\n{}", file_name(&out)), out.clone(), now);
+                } else {
+                    lines.insert(0, trf("输出文件：{}", &[&out.display()]));
+                    self.report = Some(Report { title, lines, out: Some(out.clone()) });
+                }
                 if out == src {
                     self.reload_target();
                 }
@@ -1917,7 +1956,7 @@ impl App {
             _ => xlsx::export_new(&path, &refs),
         };
         match r {
-            Ok(_) => self.report = Some(Report { title: trf("已导出 {} 行", &[&lines.len()]), lines: vec![path.display().to_string()], out: Some(path) }),
+            Ok(_) => self.toast_file(format!("{}\n{}", trf("已导出 {} 行", &[&lines.len()]), file_name(&path)), path, now),
             Err(e) => self.toast(trf("导出失败：{}", &[&e]), true, now),
         }
     }
@@ -1989,30 +2028,26 @@ impl App {
             let ppp = ui.ctx().pixels_per_point();
             ui.label(RichText::new("PDF Text Export").strong().size(theme::snap_font(14.5, ppp)).color(ui.visuals().strong_text_color()));
             ui.add_space(14.0);
-            let target_label = tr("目标文档");
-            let split_label = tr("双栏");
-            let tabs_left = ui.cursor().left();
-            let prev_tab = self.tab;
-            segmented(
-                ui,
-                "center_tab",
-                &mut self.tab,
-                &[
-                    (CenterTab::Pdf, Some(Icon::File), "PDF"),
-                    (CenterTab::Split, Some(Icon::Columns), split_label),
-                    (CenterTab::Target, Some(Icon::Table), target_label),
-                ],
-                false,
-                dark,
-            );
-            if self.tab != prev_tab
-                && self.tab == CenterTab::Split
-                && matches!(&self.target, Some(Target::Word { .. }))
-                && self.word_mode == WordMode::Split
-            {
-                self.word_mode = WordMode::Preview;
+            let has_pdf = !self.pages.is_empty();
+            // View tabs only matter once something is open (the welcome screen has none)
+            if has_pdf || self.target.is_some() {
+                let target_label = tr("目标文档");
+                let split_label = tr("双栏");
+                let tabs_left = ui.cursor().left();
+                segmented(
+                    ui,
+                    "center_tab",
+                    &mut self.tab,
+                    &[
+                        (CenterTab::Pdf, Some(Icon::File), "PDF"),
+                        (CenterTab::Split, Some(Icon::Columns), split_label),
+                        (CenterTab::Target, Some(Icon::Table), target_label),
+                    ],
+                    false,
+                    dark,
+                );
+                holes.push(Rect::from_x_y_ranges(tabs_left..=ui.cursor().left(), bar.y_range()));
             }
-            holes.push(Rect::from_x_y_ranges(tabs_left..=ui.cursor().left(), bar.y_range()));
             if self.processing {
                 let bar_w = if ui.available_width() < 620.0 { 52.0 } else { 88.0 };
                 ui.add_space(8.0);
@@ -2047,12 +2082,9 @@ impl App {
                 let settings_open = egui::Popup::is_id_open(ui.ctx(), settings_id.with("popup"));
                 let settings = icons::button_active(ui, settings_id, Icon::Settings, settings_open, tr("设置"));
                 self.settings_menu(&settings);
-                let (icon, tip) = if dark { (Icon::Sun, tr("切换到浅色")) } else { (Icon::Moon, tr("切换到深色")) };
-                if icons::button(ui, icon, tip).clicked() {
-                    self.prefs.dark = !self.prefs.dark;
-                    theme::apply(ui.ctx(), self.prefs.dark);
+                if has_pdf {
+                    icons::toggle(ui, Icon::PanelRight, &mut self.prefs.show_text_panel, tr("显示/隐藏右侧文字列表"));
                 }
-                icons::toggle(ui, Icon::PanelRight, &mut self.prefs.show_text_panel, tr("显示/隐藏右侧文字列表"));
                 // Top bar icon notification when an update is available, downloading, or ready to restart
                 match &self.updater.state {
                     crate::update::State::Available(r) => {
@@ -2164,7 +2196,21 @@ impl App {
                             ui.ctx().request_repaint();
                         }
                         hdivider(ui, dark);
-                        toggle_row(ui, "show_boxes", &mut self.prefs.show_boxes, tr("预览中显示文字框"), dark);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(tr("外观")).size(13.0).color(ui.visuals().text_color()));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if segmented(
+                                    ui,
+                                    "theme",
+                                    &mut self.prefs.dark,
+                                    &[(false, Some(Icon::Sun), tr("浅色")), (true, Some(Icon::Moon), tr("深色"))],
+                                    false,
+                                    dark,
+                                ) {
+                                    theme::apply(ui.ctx(), self.prefs.dark);
+                                }
+                            });
+                        });
                         hdivider(ui, dark);
                         toggle_row(ui, "excel_numeric", &mut self.prefs.numeric, tr("Excel：数字按数值写入"), dark);
                     });
@@ -2442,9 +2488,6 @@ impl App {
                     self.sync_selection_after_change(&prev_selected, false);
                 }
                 if !self.selected.is_empty() {
-                    if icons::button(ui, Icon::Close, tr("取消选择")).clicked() {
-                        self.clear_selection();
-                    }
                     badge_tinted(ui, &self.selected.len().to_string(), p.accent, p.accent_soft);
                 } else if !self.pages.is_empty() {
                     let total: usize = if self.filter_all { self.pages.iter().map(|p| p.lines.len()).sum() } else { self.pages.get(self.current).map(|p| p.lines.len()).unwrap_or(0) };
@@ -2487,18 +2530,8 @@ impl App {
         });
 
         if !self.selected.is_empty() {
-            if self.focus_selection_edit {
-                self.selection_expanded = true;
-                if self.selection_mode == SelectionMode::Preview {
-                    self.selection_mode = SelectionMode::Split;
-                }
-            }
             let avail_h = ui.available_height();
-            let card_h = if self.selection_expanded {
-                (avail_h * 0.48).clamp(170.0, 330.0).min((avail_h - 90.0).max(120.0))
-            } else {
-                40.0
-            };
+            let card_h = (avail_h * 0.36).clamp(120.0, 240.0).min((avail_h - 90.0).max(90.0));
             egui::Panel::bottom("selected_text_box")
                 .exact_size(card_h)
                 .show_separator_line(false)
@@ -2733,11 +2766,6 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let chev = if self.selection_expanded { Icon::ChevronDown } else { Icon::ChevronUp };
-                    let tip = if self.selection_expanded { tr("收起选中文字面板") } else { tr("展开选中文字面板") };
-                    if icons::small_button(ui, chev, tip).clicked() {
-                        self.selection_expanded = !self.selection_expanded;
-                    }
                     icons::show(ui, Icon::Edit, 13.5, p.accent);
                     ui.label(RichText::new(tr("已选文字")).small().strong().color(ui.visuals().strong_text_color()));
                     badge(ui, &trf("{} 行 · {} 字", &[&line_cnt, &char_cnt]), p.muted);
@@ -2747,51 +2775,10 @@ impl App {
                             self.reset_selection_text();
                         }
                     }
-                    if self.selection_expanded {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let compact = ui.available_width() < 165.0;
-                            segmented(
-                                ui,
-                                "sel_mode",
-                                &mut self.selection_mode,
-                                &[
-                                    (SelectionMode::Edit, Some(Icon::Edit), tr("编辑")),
-                                    (SelectionMode::Preview, Some(Icon::Eye), tr("预览")),
-                                    (SelectionMode::Split, Some(Icon::Columns), tr("分栏")),
-                                ],
-                                compact,
-                                dark,
-                            );
-                        });
-                    }
                 });
-
-                if !self.selection_expanded {
-                    return;
-                }
                 ui.add_space(6.0);
                 let avail = ui.available_size();
-                let body_w = avail.x.max(80.0);
-                let body_h = avail.y.max(48.0);
-                match self.selection_mode {
-                    SelectionMode::Edit => self.selected_text_editor_box(ui, body_w, body_h),
-                    SelectionMode::Preview => self.selected_text_preview_box(ui, body_w, body_h),
-                    SelectionMode::Split => {
-                        if body_w >= 440.0 {
-                            let col_w = ((body_w - 6.0) * 0.5).max(110.0);
-                            ui.allocate_ui_with_layout(egui::vec2(body_w, body_h), Layout::left_to_right(Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                self.selected_text_editor_box(ui, col_w, body_h);
-                                self.selected_text_preview_box(ui, col_w, body_h);
-                            });
-                        } else {
-                            let half_h = ((body_h - 6.0) * 0.5).max(40.0);
-                            self.selected_text_editor_box(ui, body_w, half_h);
-                            ui.add_space(6.0);
-                            self.selected_text_preview_box(ui, body_w, (body_h - half_h - 6.0).max(40.0));
-                        }
-                    }
-                }
+                self.selected_text_editor_box(ui, avail.x.max(80.0), avail.y.max(48.0));
             });
     }
 
@@ -2840,74 +2827,6 @@ impl App {
         });
     }
 
-    fn selected_text_preview_box(&self, ui: &mut egui::Ui, w: f32, h: f32) {
-        let p = palette(self.prefs.dark);
-        let ppp = ui.ctx().pixels_per_point();
-        let hl = theme::hairline(ppp);
-        let text_col = ui.visuals().text_color();
-        let strong_col = ui.visuals().strong_text_color();
-        ui.allocate_ui_with_layout(egui::vec2(w, h), Layout::top_down(Align::Min), |ui| {
-            egui::Frame::new()
-                .fill(p.card)
-                .stroke(Stroke::new(hl, p.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        icons::show(ui, Icon::Eye, 12.0, p.accent);
-                        ui.label(RichText::new(tr("实时预览")).small().strong().color(p.muted));
-                        if let Some(pk) = &self.pending_target {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                badge_max(ui, &format!("→ {}", self.pick_label(pk)), p.warn, (ui.available_width() - 4.0).max(40.0));
-                            });
-                        } else if let Some(ai) = self.active {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                badge(ui, &format!("#{}", ai + 1), p.accent);
-                            });
-                        }
-                    });
-                    ui.add_space(3.0);
-                    let scroll_h = (ui.available_height() - 2.0).max(24.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("sel_prev_scroll")
-                        .min_scrolled_height(scroll_h)
-                        .max_height(scroll_h)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let wrap_w = ui.available_width().max(24.0);
-                            if self.selection_text.is_empty() {
-                                ui.label(RichText::new(tr("（空内容）")).small().color(p.muted));
-                            } else {
-                                let lines: Vec<&str> = self.selection_text.split('\n').collect();
-                                if lines.len() == 1 {
-                                    let job = LayoutJob::simple(lines[0].to_string(), theme::font(13.0, ppp), strong_col, wrap_w);
-                                    ui.add(egui::Label::new(job).selectable(true));
-                                } else {
-                                    let num_w = if lines.len() >= 100 { 26.0 } else { 18.0 };
-                                    let line_wrap_w = (wrap_w - num_w - 6.0).max(20.0);
-                                    for (idx, ln) in lines.iter().enumerate() {
-                                        ui.horizontal_top(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.allocate_ui_with_layout(egui::vec2(num_w, 16.0), Layout::right_to_left(Align::Center), |ui| {
-                                                ui.label(RichText::new((idx + 1).to_string()).small().color(p.muted.gamma_multiply(0.75)));
-                                            });
-                                            if ln.is_empty() {
-                                                ui.label(RichText::new("↵").small().color(p.muted.gamma_multiply(0.45)));
-                                            } else {
-                                                let job = LayoutJob::simple((*ln).to_string(), theme::font(13.0, ppp), text_col, line_wrap_w);
-                                                ui.add(egui::Label::new(job).selectable(true));
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        });
-                });
-        });
-    }
-
     fn mapping_panel(&mut self, ui: &mut egui::Ui) {
         let p = palette(self.prefs.dark);
         let dark = self.prefs.dark;
@@ -2925,27 +2844,52 @@ impl App {
                 let kind = self.default_kind();
                 self.mappings.push(Mapping { enabled: true, kind, target: String::new(), value: String::new(), rule: String::new(), source_lines: vec![] });
             }
-            if icons::button(ui, Icon::Wand, tr("按规则提取")).clicked() {
-                let n = self.apply_rules();
-                self.toast(trf("规则提取完成：{} 项", &[&n]), false, now);
-            }
             let tpl = icons::button(ui, Icon::Bookmark, tr("模板"));
             egui::Popup::menu(&tpl).show(|ui| {
-                ui.set_min_width(160.0);
+                ui.set_min_width(200.0);
+                let mut load: Option<PathBuf> = None;
                 if ui.button(tr("保存为模板…")).clicked() {
                     ui.close();
                     self.save_template(now);
                 }
                 if ui.button(tr("载入模板…")).clicked() {
                     ui.close();
-                    if let Some(f) = self.dialog().add_filter(tr("PDF Text Export 模板"), &["json"]).pick_file() {
-                        match self.load_template(&f) {
-                            Ok(_) => self.toast(tr("模板已载入"), false, now),
-                            Err(e) => self.toast(e, true, now),
+                    load = self.dialog().add_filter(tr("PDF Text Export 模板"), &["json"]).pick_file();
+                }
+                if !self.prefs.recent_templates.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(tr("最近使用")).small().color(p.muted));
+                    for r in self.prefs.recent_templates.clone() {
+                        let name = r.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        if ui.button(name).on_hover_text(r.display().to_string()).clicked() {
+                            ui.close();
+                            load = Some(r);
+                        }
+                    }
+                }
+                if let Some(f) = load {
+                    match self.load_template(&f) {
+                        Ok(_) => self.toast(trf("模板已载入：{}", &[&file_name(&f)]), false, now),
+                        Err(e) => {
+                            if !f.is_file() {
+                                let key = template_key(&f);
+                                self.prefs.recent_templates.retain(|r| template_key(r) != key);
+                            }
+                            self.toast(e, true, now)
                         }
                     }
                 }
             });
+            // Regex rules are an advanced feature: the column shows on demand or once any rule exists
+            let has_rules = self.mappings.iter().any(|m| !m.rule.trim().is_empty());
+            if has_rules {
+                if icons::button(ui, Icon::Wand, tr("按规则提取")).clicked() {
+                    let n = self.apply_rules();
+                    self.toast(trf("规则提取完成：{} 项", &[&n]), false, now);
+                }
+            } else {
+                chip_toggle(ui, &mut self.prefs.show_rules, ".*", tr("显示提取规则（正则）列"), dark);
+            }
             let clear_btn = ui
                 .add_enabled_ui(!self.mappings.is_empty(), |ui| icons::button(ui, Icon::Trash, tr("清空")))
                 .inner;
@@ -2968,13 +2912,7 @@ impl App {
                         });
                     });
             }
-            ui.add_space(4.0);
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_enabled_ui(!self.selected.is_empty(), |ui| {
-                if button(ui, None, tr("加入选中文字"), Btn::Secondary, dark).clicked() {
-                    self.add_selection_as_mappings();
-                }
-            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let enabled = self.can_fill();
                 let ready = self.ready_mapping_count();
@@ -2997,14 +2935,6 @@ impl App {
                         self.do_fill(now);
                     }
                 });
-                segmented(
-                    ui,
-                    "fill_dir",
-                    &mut self.prefs.fill_down,
-                    &[(true, Some(Icon::ArrowDown), tr("向下")), (false, Some(Icon::ArrowRight), tr("向右"))],
-                    true,
-                    dark,
-                );
                 // Target file name takes only the leftover width, so it can never push out the actions
                 if let Some(t) = &self.target {
                     let max_w = ui.available_width() - 8.0;
@@ -3054,15 +2984,28 @@ impl App {
         let has_sel = !self.selected.is_empty();
         let mut tip_resp: Option<egui::Response> = None;
         let mut jump_to_target: Option<String> = None;
+        // Excel has a single mapping kind, so its type column carries no information
+        let show_kind = excel != Some(true);
+        let show_rule = self.prefs.show_rules || self.mappings.iter().any(|m| !m.rule.trim().is_empty());
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let avail = ui.available_width();
-            let flex = (avail - 288.0).max(560.0);
-            let target_w = (flex * 0.21).clamp(140.0, 220.0);
-            let old_w = (flex * 0.17).clamp(110.0, 220.0);
-            let val_w = (flex * 0.38).clamp(220.0, 480.0);
+            let fixed = 82.0 + if show_kind { 116.0 } else { 0.0 };
+            let flex = (avail - fixed).max(560.0);
+            let target_w = (flex * 0.21).clamp(140.0, 240.0);
+            let old_w = (flex * 0.17).clamp(110.0, 240.0);
+            let val_w = (flex * if show_rule { 0.38 } else { 0.58 }).clamp(220.0, 720.0);
             let rule_w = (flex * 0.24).clamp(130.0, 280.0);
-            egui::Grid::new("mapgrid").num_columns(8).striped(true).spacing([8.0, 4.0]).min_row_height(24.0).show(ui, |ui| {
-                for h in ["", tr("启用"), tr("类型"), tr("目标位置"), tr("原值"), tr("写入值"), tr("提取规则"), ""] {
+            let mut headers = vec![""];
+            if show_kind {
+                headers.push(tr("类型"));
+            }
+            headers.extend([tr("目标位置"), tr("原值"), tr("写入值")]);
+            if show_rule {
+                headers.push(tr("提取规则"));
+            }
+            headers.push("");
+            egui::Grid::new("mapgrid").num_columns(headers.len()).striped(true).spacing([8.0, 4.0]).min_row_height(24.0).show(ui, |ui| {
+                for h in headers {
                     ui.label(RichText::new(h).small().strong().color(p.muted));
                 }
                 ui.end_row();
@@ -3088,10 +3031,20 @@ impl App {
                         ui.painter().rect_stroke(pill_r, CornerRadius::same(6), pill_stroke, StrokeKind::Inside);
                     }
                     ui.painter().text(pill_r.center(), Align2::CENTER_CENTER, format!("#{}", i + 1), FontId::proportional(11.0), pill_fg);
+                    if !m.enabled {
+                        // Disabled: struck through
+                        let y = pill_r.center().y;
+                        ui.painter().line_segment([egui::pos2(pill_r.left() + 4.0, y), egui::pos2(pill_r.right() - 4.0, y)], Stroke::new(1.2, pill_fg));
+                    }
                     if dresp.hovered() {
                         self.next_hovered_mapping = Some(i);
                     }
-                    if dresp.on_hover_text(format!("#{} · {}", i + 1, tr("点击激活此映射，并在预览中定位"))).clicked() {
+                    let state = if m.enabled { tr("已启用") } else { tr("已停用") };
+                    let dresp = dresp.on_hover_text(format!("#{} · {}\n{}", i + 1, state, tr("点击激活并定位 · 右键或 Ctrl+点击启用/停用")));
+                    let toggle_enabled = dresp.secondary_clicked() || (dresp.clicked() && ui.input(|inp| inp.modifiers.command));
+                    if toggle_enabled {
+                        m.enabled = !m.enabled;
+                    } else if dresp.clicked() {
                         self.active = if is_active { None } else { Some(i) };
                         if self.active.is_some() {
                             self.pending_target = None;
@@ -3103,19 +3056,11 @@ impl App {
                             }
                         }
                     }
-                    ui.allocate_ui_with_layout(egui::vec2(26.0, 30.0), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                        ui.checkbox(&mut m.enabled, "");
-                    });
-                    let kinds: &[FillKind] = match excel {
-                        Some(true) => &[FillKind::ExcelCell],
-                        Some(false) => &[FillKind::WordReplace, FillKind::WordPara, FillKind::WordTable, FillKind::WordAppend],
-                        None => &[FillKind::ExcelCell, FillKind::WordReplace, FillKind::WordPara, FillKind::WordTable, FillKind::WordAppend],
-                    };
-                    if excel == Some(true) && m.kind == FillKind::ExcelCell {
-                        ui.allocate_ui_with_layout(egui::vec2(108.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
-                            badge(ui, m.kind.label(), if m.enabled { ui.visuals().text_color() } else { p.muted });
-                        });
-                    } else {
+                    if show_kind {
+                        let kinds: &[FillKind] = match excel {
+                            Some(false) => &[FillKind::WordReplace, FillKind::WordPara, FillKind::WordTable, FillKind::WordAppend],
+                            _ => &[FillKind::ExcelCell, FillKind::WordReplace, FillKind::WordPara, FillKind::WordTable, FillKind::WordAppend],
+                        };
                         egui::ComboBox::from_id_salt(("kind", i)).width(108.0).selected_text(m.kind.label()).show_ui(ui, |ui| {
                             for k in kinds {
                                 ui.selectable_value(&mut m.kind, *k, k.label());
@@ -3170,15 +3115,17 @@ impl App {
                     if vr.hovered() {
                         self.next_hovered_mapping = Some(i);
                     }
-                    let rule_err = !m.rule.trim().is_empty() && Regex::new(m.rule.trim()).is_err();
-                    let mut re_edit = grid_singleline_edit(&mut m.rule, rule_w).hint_text("regex").font(egui::TextStyle::Monospace);
-                    if !m.enabled {
-                        re_edit = re_edit.text_color(p.muted);
-                    }
-                    let rr = ui.add(re_edit);
-                    if rule_err {
-                        ui.painter().rect_stroke(rr.rect, CornerRadius::same(8), Stroke::new(1.2, p.err), StrokeKind::Inside);
-                        rr.on_hover_text(tr("正则格式有误"));
+                    if show_rule {
+                        let rule_err = !m.rule.trim().is_empty() && Regex::new(m.rule.trim()).is_err();
+                        let mut re_edit = grid_singleline_edit(&mut m.rule, rule_w).hint_text("regex").font(egui::TextStyle::Monospace);
+                        if !m.enabled {
+                            re_edit = re_edit.text_color(p.muted);
+                        }
+                        let rr = ui.add(re_edit);
+                        if rule_err {
+                            ui.painter().rect_stroke(rr.rect, CornerRadius::same(8), Stroke::new(1.2, p.err), StrokeKind::Inside);
+                            rr.on_hover_text(tr("正则格式有误"));
+                        }
                     }
                     let act_resp = ui.allocate_ui_with_layout(egui::vec2(48.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
@@ -3292,7 +3239,7 @@ impl App {
         ui.add_space(6.0);
         let ps = &self.pages[self.current];
         let note = ps.note.clone();
-        let mut right_w = 72.0;
+        let mut right_w = 38.0;
         if note.is_some() {
             right_w += 22.0;
         }
@@ -3315,9 +3262,6 @@ impl App {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icons::button(ui, Icon::Scan, tr("本页强制 OCR")).clicked() {
                 self.reprocess(vec![self.current], true);
-            }
-            if icons::button(ui, Icon::Refresh, tr("重新提取")).clicked() {
-                self.reprocess(vec![self.current], false);
             }
         });
     }
@@ -3703,6 +3647,55 @@ impl App {
         });
     }
 
+    /// First screen: one drop / open card per input (PDF and target document)
+    fn welcome_view(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_size();
+        let gap = 10.0;
+        let side_by_side = avail.x >= 560.0;
+        let card = if side_by_side {
+            egui::vec2(((avail.x - gap) * 0.5).max(100.0), avail.y)
+        } else {
+            egui::vec2(avail.x, ((avail.y - gap) * 0.5).max(100.0))
+        };
+        let layout = if side_by_side { Layout::left_to_right(Align::Min) } else { Layout::top_down(Align::Min) };
+        ui.allocate_ui_with_layout(avail, layout, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(gap);
+            ui.allocate_ui_with_layout(card, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(card);
+                self.empty_state(
+                    ui,
+                    Icon::File,
+                    tr("1. 打开或拖拽 PDF 文件"),
+                    tr("提取 PDF 中的文字（扫描件自动 OCR） · Ctrl+O"),
+                    tr("打开 PDF"),
+                    |app| {
+                        if let Some(f) = app.dialog().add_filter("PDF", &["pdf"]).pick_file() {
+                            app.open_pdf(f, None);
+                        }
+                    },
+                );
+            });
+            ui.allocate_ui_with_layout(card, Layout::top_down(Align::Min), |ui| {
+                ui.set_min_size(card);
+                self.empty_state(
+                    ui,
+                    Icon::Table,
+                    tr("2. 打开或拖拽要填写的 Word / Excel"),
+                    tr("支持 .docx / .xlsx / .xlsm，也可拖入模板 .json"),
+                    tr("打开 Word / Excel"),
+                    |app| {
+                        if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
+                            let now = app.frame_now;
+                            if let Err(e) = app.open_target(f) {
+                                app.toast(e, true, now);
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
+
     fn target_view(&mut self, ui: &mut egui::Ui) {
         let p = palette(self.prefs.dark);
         let dark = self.prefs.dark;
@@ -3716,8 +3709,9 @@ impl App {
                 tr("打开 Word / Excel"),
                 |app| {
                     if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
+                        let now = app.frame_now;
                         if let Err(e) = app.open_target(f) {
-                            app.toast(e, true, 0.0);
+                            app.toast(e, true, now);
                         }
                     }
                 },
@@ -3944,9 +3938,8 @@ impl App {
                             "word_mode",
                             &mut self.word_mode,
                             &[
-                                (WordMode::Edit, Some(Icon::Edit), tr("编辑")),
                                 (WordMode::Preview, Some(Icon::Eye), tr("预览")),
-                                (WordMode::Split, Some(Icon::Columns), tr("分栏")),
+                                (WordMode::Edit, Some(Icon::Edit), tr("编辑")),
                             ],
                             compact_mode,
                             dark,
@@ -4017,36 +4010,12 @@ impl App {
                 });
                 ui.add_space(6.0);
 
-                let avail = ui.available_size();
                 match self.word_mode {
                     WordMode::Edit => {
                         self.word_editor_pane(ui, doc, &table_map, false);
                     }
                     WordMode::Preview => {
                         self.word_preview_pane(ui, doc, &table_map, &para_map, &replaces, &appends, &mapping_values, &mut pick, false);
-                    }
-                    WordMode::Split => {
-                        if avail.x >= 640.0 {
-                            let col_w = ((avail.x - 8.0) * 0.5).max(200.0);
-                            ui.allocate_ui_with_layout(avail, Layout::left_to_right(Align::Min), |ui| {
-                                ui.allocate_ui_with_layout(egui::vec2(col_w, avail.y), Layout::top_down(Align::Min), |ui| {
-                                    self.word_editor_pane(ui, doc, &table_map, true);
-                                });
-                                ui.add_space(8.0);
-                                ui.allocate_ui_with_layout(egui::vec2(col_w, avail.y), Layout::top_down(Align::Min), |ui| {
-                                    self.word_preview_pane(ui, doc, &table_map, &para_map, &replaces, &appends, &mapping_values, &mut pick, true);
-                                });
-                            });
-                        } else {
-                            let half_h = ((avail.y - 8.0) * 0.5).max(40.0);
-                            ui.allocate_ui_with_layout(egui::vec2(avail.x, half_h), Layout::top_down(Align::Min), |ui| {
-                                self.word_editor_pane(ui, doc, &table_map, true);
-                            });
-                            ui.add_space(8.0);
-                            ui.allocate_ui_with_layout(egui::vec2(avail.x, half_h), Layout::top_down(Align::Min), |ui| {
-                                self.word_preview_pane(ui, doc, &table_map, &para_map, &replaces, &appends, &mapping_values, &mut pick, true);
-                            });
-                        }
                     }
                 }
             }
@@ -4570,9 +4539,7 @@ impl App {
                                     }
                                     if resp.double_clicked() {
                                         self.pending_target = None;
-                                        if self.word_mode == WordMode::Preview {
-                                            self.word_mode = WordMode::Split;
-                                        }
+                                        self.word_mode = WordMode::Edit;
                                         self.word_focus_req = Some((WordFocus::Para(bi), Some(0)));
                                     } else if resp.clicked() {
                                         *pick = Some(Pick::Para { block: bi, append: false });
@@ -4646,9 +4613,7 @@ impl App {
                                                 .interact_pointer_pos()
                                                 .map(|pos| galley.cursor_from_pos(pos - origin).index.into())
                                                 .unwrap_or(0);
-                                            if self.word_mode == WordMode::Preview {
-                                                self.word_mode = WordMode::Split;
-                                            }
+                                            self.word_mode = WordMode::Edit;
                                             self.word_focus_req = Some((WordFocus::Para(bi), Some(cpos)));
                                         } else if resp.clicked() {
                                             *pick = Some(Pick::Para { block: bi, append: !text.trim().is_empty() });
@@ -4777,9 +4742,7 @@ impl App {
                                             };
                                             if resp.double_clicked() {
                                                 self.pending_target = None;
-                                                if self.word_mode == WordMode::Preview {
-                                                    self.word_mode = WordMode::Split;
-                                                }
+                                                self.word_mode = WordMode::Edit;
                                                 self.word_focus_req = Some((WordFocus::Cell { block: bi, t: key.0, r: key.1, c: key.2 }, Some(0)));
                                             } else if resp.clicked() {
                                                 *pick = Some(Pick::Table { t: key.0, r: key.1, c: key.2 });
@@ -4869,6 +4832,7 @@ impl App {
         self.toasts.retain(|t| t.until > now);
         if !self.toasts.is_empty() {
             let mut dismiss = None;
+            let mut hold = None;
             let mut fading = false;
             egui::Area::new(egui::Id::unique("toasts"))
                 .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
@@ -4876,6 +4840,51 @@ impl App {
                 .show(ctx, |ui| {
                     for (idx, t) in self.toasts.iter().enumerate() {
                         let rem = (t.until - now).max(0.0);
+                        if let Some(out) = &t.out {
+                            // Action toast: buttons instead of click-to-dismiss; hovering keeps it open
+                            let alpha = if rem < 0.35 {
+                                fading = true;
+                                (rem / 0.35) as f32
+                            } else {
+                                1.0
+                            };
+                            let r = egui::Frame::new()
+                                .fill(ui.visuals().window_fill.gamma_multiply(alpha))
+                                .stroke(Stroke::new(1.0, p.border.gamma_multiply(alpha)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(12, 9))
+                                .shadow(ui.visuals().popup_shadow)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(420.0);
+                                    ui.horizontal(|ui| {
+                                        let (pill, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                        ui.painter().rect_filled(pill, CornerRadius::same(6), p.ok.gamma_multiply(0.16 * alpha));
+                                        icons::paint(ui.painter(), pill.shrink(4.0), Icon::Check, p.ok.gamma_multiply(alpha));
+                                        ui.label(RichText::new(&t.text).color(ui.visuals().text_color().gamma_multiply(alpha)));
+                                        if icons::small_button(ui, Icon::Close, tr("关闭")).clicked() {
+                                            dismiss = Some(idx);
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(28.0);
+                                        if button(ui, Some(Icon::External), tr("打开文件"), Btn::Primary, dark).clicked() {
+                                            open_external(out);
+                                            dismiss = Some(idx);
+                                        }
+                                        if button(ui, Some(Icon::Folder), tr("打开所在文件夹"), Btn::Secondary, dark).clicked() {
+                                            reveal(out);
+                                            dismiss = Some(idx);
+                                        }
+                                    });
+                                })
+                                .response;
+                            if ui.rect_contains_pointer(r.rect) {
+                                hold = Some(idx);
+                            }
+                            ui.add_space(6.0);
+                            continue;
+                        }
                         let alpha = if rem < 0.35 {
                             fading = true;
                             (rem / 0.35) as f32
@@ -4912,6 +4921,11 @@ impl App {
                         ui.add_space(6.0);
                     }
                 });
+            if let Some(i) = hold
+                && let Some(t) = self.toasts.get_mut(i)
+            {
+                t.until = t.until.max(now + 1.5);
+            }
             if let Some(i) = dismiss {
                 self.toasts.remove(i);
             }
@@ -5449,7 +5463,6 @@ impl App {
         let dark = self.prefs.dark;
         let now = Self::now(ui.ctx());
         let ready = self.ready_mapping_count();
-        let can_fill = self.can_fill();
         let show = self.tab == CenterTab::Split
             || self.pending_target.is_some()
             || !self.selected.is_empty()
@@ -5473,30 +5486,17 @@ impl App {
             .show(ui, |ui| {
                 let row_h = ui.spacing().interact_size.y;
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.add_enabled_ui(can_fill, |ui| {
-                        let fill_label = if ready > 0 {
-                            trf("一键填入 ({})", &[&ready])
-                        } else {
-                            tr("一键填入").to_string()
-                        };
-                        if button(ui, Some(Icon::Zap), &fill_label, Btn::Primary, dark)
-                            .on_hover_text(tr("一键写入到默认输出文件（不覆盖原文件）"))
-                            .clicked()
-                        {
-                            self.do_quick_fill(now);
-                        }
-                        if icons::button(ui, Icon::Download, tr("另存为…")).clicked() {
-                            self.do_fill(now);
-                        }
-                    });
-                    if self.tab != CenterTab::Split && !self.pages.is_empty() && self.target.is_some() {
-                        if icons::button(ui, Icon::Columns, tr("PDF 与目标文档双栏对照")).clicked() {
-                            self.tab = CenterTab::Split;
-                            if matches!(&self.target, Some(Target::Word { .. })) && self.word_mode == WordMode::Split {
-                                self.word_mode = WordMode::Preview;
-                            }
-                        }
+                    // Fill direction only matters when several lines are paired with one start position
+                    if self.target.is_some() && (self.selected.len() > 1 || (self.pending_target.is_some() && self.active.is_none())) {
+                        segmented(
+                            ui,
+                            "fill_dir",
+                            &mut self.prefs.fill_down,
+                            &[(true, Some(Icon::ArrowDown), tr("向下")), (false, Some(Icon::ArrowRight), tr("向右"))],
+                            false,
+                            dark,
+                        );
+                        ui.label(RichText::new(tr("多行填充方向")).small().color(p.muted));
                     }
                     let left_w = (ui.available_width() - 4.0).max(40.0);
                     ui.allocate_ui_with_layout(egui::vec2(left_w, row_h), Layout::left_to_right(Align::Center), |ui| {
@@ -5533,11 +5533,7 @@ impl App {
                             }
                             if icons::small_button(ui, Icon::Edit, tr("编辑选中文字")).clicked() {
                                 self.prefs.show_text_panel = true;
-                                self.selection_expanded = true;
                                 self.focus_selection_edit = true;
-                                if self.selection_mode == SelectionMode::Preview {
-                                    self.selection_mode = SelectionMode::Split;
-                                }
                             }
                             if icons::small_button(ui, Icon::Close, tr("取消选择")).clicked() {
                                 self.clear_selection();
@@ -5626,6 +5622,7 @@ impl App {
         self.next_hovered_pdf_line = None;
         self.next_hovered_excel_cell = None;
         self.next_hovered_word_pick = None;
+        self.frame_now = Self::now(&ctx);
         self.poll_worker(&ctx);
         if let Some((msg, err)) = self.updater.poll() {
             self.toast(msg, err, Self::now(&ctx));
@@ -5646,16 +5643,23 @@ impl App {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.canvas).inner_margin(m(16, 0, 0, 0)))
             .show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("mapping")
-            .resizable(true)
-            .default_size(240.0)
-            .min_size(120.0)
-            .max_size(420.0)
-            .show_separator_line(false)
-            .frame(card_frame(&p, ppp, m(G, G, H, G)).inner_margin(egui::Margin::symmetric(12, 10)))
-            .show(ui, |ui| self.mapping_panel(ui));
         let has_pdf = !self.pages.is_empty();
-        if has_pdf {
+        // Before anything is opened only the welcome screen is shown
+        let welcome = !has_pdf && self.target.is_none();
+        let show_mapping = !welcome || !self.mappings.is_empty();
+        if show_mapping {
+            egui::Panel::bottom("mapping")
+                .resizable(true)
+                .default_size(240.0)
+                .min_size(120.0)
+                .max_size(420.0)
+                .show_separator_line(false)
+                .frame(card_frame(&p, ppp, m(G, G, H, G)).inner_margin(egui::Margin::symmetric(12, 10)))
+                .show(ui, |ui| self.mapping_panel(ui));
+        }
+        // A single page needs no page list (toolbar and keyboard cover navigation)
+        let show_pages = self.pages.len() > 1;
+        if show_pages {
             egui::Panel::left("pages")
                 .resizable(true)
                 .default_size(160.0)
@@ -5665,7 +5669,7 @@ impl App {
                 .frame(card_frame(&p, ppp, m(G, H, 0, H)).inner_margin(egui::Margin::same(6)))
                 .show(ui, |ui| self.pages_panel(ui));
         }
-        let show_text = self.prefs.show_text_panel;
+        let show_text = self.prefs.show_text_panel && has_pdf;
         if show_text {
             egui::Panel::right("text")
                 .resizable(true)
@@ -5677,8 +5681,17 @@ impl App {
                 .show(ui, |ui| self.text_panel(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.canvas).inner_margin(m(if has_pdf { H } else { G }, if show_text { H } else { G }, 0, H)))
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(m(
+                if show_pages { H } else { G },
+                if show_text { H } else { G },
+                0,
+                if show_mapping { H } else { G },
+            )))
             .show(ui, |ui| {
+                if welcome {
+                    self.welcome_view(ui);
+                    return;
+                }
                 self.pairing_bar(ui);
                 match self.tab {
                     CenterTab::Pdf => self.pdf_view(ui),
@@ -5836,8 +5849,6 @@ mod tests {
             selected: BTreeSet::from([(0, 0), (0, 1)]),
             selection_text: "support@anthropic.com\nOctober 31, 2026".into(),
             selection_dirty: true,
-            selection_mode: SelectionMode::Split,
-            selection_expanded: true,
             focus_selection_edit: true,
             anchor: Some(0),
             filter: String::new(),
@@ -5855,7 +5866,7 @@ mod tests {
             word_table_heights: HashMap::new(),
             word_prev_table_heights: HashMap::new(),
             word_doc_gen: 0,
-            word_mode: WordMode::Split,
+            word_mode: WordMode::Preview,
             word_focus: None,
             word_cursor_char: 0,
             word_focus_req: None,
@@ -5889,17 +5900,15 @@ mod tests {
             licenses_query: String::new(),
             pending_rules: false,
             updater: crate::update::Updater::new(),
+            frame_now: 0.0,
         };
         let ctx = egui::Context::default();
         for (w, h) in [(1280.0_f32, 800.0_f32), (800.0, 420.0), (500.0, 260.0), (360.0, 200.0), (360.0, 140.0)] {
-            for mode in [SelectionMode::Split, SelectionMode::Edit, SelectionMode::Preview] {
-                app.selection_mode = mode;
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h)));
-                raw.events.push(egui::Event::Text("X".into()));
-                let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
-                out.textures_delta.clear();
-            }
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h)));
+            raw.events.push(egui::Event::Text("X".into()));
+            let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
+            out.textures_delta.clear();
         }
         // Test Excel Split view with hovered cell preview
         let tmp_xlsx = std::env::temp_dir().join("pdft_smoke_test.xlsx");
@@ -5928,25 +5937,33 @@ mod tests {
             ]));
             app.target = Some(Target::Word { path: tmp_docx.clone(), doc });
             app.tab = CenterTab::Split;
-            app.word_mode = WordMode::Split;
-            for pick in [
-                Pick::Para { block: 0, append: true },
-                Pick::Table { t: 1, r: 2, c: 2 },
-                Pick::Placeholder(0),
-                Pick::Append,
-            ] {
-                app.hovered_word_pick = Some(pick);
-                let mut raw = egui::RawInput::default();
-                raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)));
-                let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
-                out.textures_delta.clear();
+            for mode in [WordMode::Preview, WordMode::Edit] {
+                app.word_mode = mode;
+                for pick in [
+                    Pick::Para { block: 0, append: true },
+                    Pick::Table { t: 1, r: 2, c: 2 },
+                    Pick::Placeholder(0),
+                    Pick::Append,
+                ] {
+                    app.hovered_word_pick = Some(pick);
+                    let mut raw = egui::RawInput::default();
+                    raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+                    let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
+                    out.textures_delta.clear();
+                }
             }
         }
         let _ = std::fs::remove_file(&tmp_docx);
-        app.selection_expanded = false;
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0)));
-        let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
-        out.textures_delta.clear();
+        // Welcome screen (nothing open) and the toast with file actions
+        app.pages.clear();
+        app.target = None;
+        app.selected.clear();
+        app.toasts.push(Toast { text: "ok".into(), err: false, until: 1e9, out: Some(PathBuf::from("out.xlsx")) });
+        for (w, h) in [(1280.0_f32, 800.0_f32), (420.0, 300.0)] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h)));
+            let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
+            out.textures_delta.clear();
+        }
     }
 }
