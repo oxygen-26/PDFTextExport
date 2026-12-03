@@ -177,11 +177,14 @@ impl App {
         } else {
             self.pdf_refine = None;
         }
-        // Prefetch adjacent pages
+        // Prefetch adjacent pages, at no more than the fit-width size: zoomed in, a full-size
+        // neighbour can be hundreds of MB, and turning to it re-renders it sharp right away anyway
+        let fit_px = (fit_w * ppp).round().clamp(320.0, max_tex) as u32;
+        let prefetch_w = want.min(fit_px);
         for adj in [cur + 1, cur.wrapping_sub(1)] {
             if adj < n && !self.textures.contains_key(&adj) && !self.pending_render.contains_key(&adj) {
-                let _ = self.worker.tx.send(Cmd::Render { page: adj, width: want, prefetch: true });
-                self.pending_render.insert(adj, want);
+                let _ = self.worker.tx.send(Cmd::Render { page: adj, width: prefetch_w, prefetch: true });
+                self.pending_render.insert(adj, prefetch_w);
             }
         }
 

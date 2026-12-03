@@ -2,10 +2,10 @@
 use crate::model::{NormRect, TextLine, TextSource};
 use windows::{
     Globalization::Language,
-    Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap},
+    Graphics::Imaging::{BitmapAlphaMode, BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap},
     Media::Ocr::{OcrEngine, OcrResult},
-    Storage::Streams::DataWriter,
-    core::HSTRING,
+    Win32::System::WinRT::IMemoryBufferByteAccess,
+    core::{HSTRING, Interface},
 };
 use crate::i18n::{tr, trf};
 use std::cell::RefCell;
@@ -78,18 +78,40 @@ fn resolve_tag(prefix: &str, installed: &[(String, String)]) -> Option<String> {
         .map(|(t, _)| t.clone())
 }
 
-/// Build the bitmap once per page; it is shared by every recognizer run on that page.
-fn make_bitmap(bgra: &[u8], w: u32, h: u32) -> windows::core::Result<SoftwareBitmap> {
-    let writer = DataWriter::new()?;
-    writer.WriteBytes(bgra)?;
-    let buffer = writer.DetachBuffer()?;
-    SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Bgra8,
-        w as i32,
-        h as i32,
-        BitmapAlphaMode::Premultiplied,
-    )
+/// A page image ready for recognition
+pub type Bitmap = SoftwareBitmap;
+
+/// A `w`×`h` BGRA bitmap for OCR whose pixels are written by `fill(bytes, stride)` straight into
+/// its own buffer, so the page image exists once instead of being copied through intermediate buffers.
+/// The bitmap is built once per page and shared by every recognizer run on that page.
+pub fn new_bitmap(
+    w: u32,
+    h: u32,
+    fill: impl FnOnce(&mut [u8], usize) -> Result<(), String>,
+) -> Result<SoftwareBitmap, String> {
+    let err = |e: windows::core::Error| e.to_string();
+    let bmp = SoftwareBitmap::CreateWithAlpha(BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied)
+        .map_err(err)?;
+    {
+        let buf = bmp.LockBuffer(BitmapBufferAccessMode::Write).map_err(err)?;
+        let plane = buf.GetPlaneDescription(0).map_err(err)?;
+        let reference = buf.CreateReference().map_err(err)?;
+        let access: IMemoryBufferByteAccess = reference.cast().map_err(err)?;
+        let (mut data, mut cap) = (std::ptr::null_mut(), 0u32);
+        // SAFETY: the buffer stays valid while `reference` and the lock are held (until the end of this block).
+        unsafe { access.GetBuffer(&mut data, &mut cap) }.map_err(err)?;
+        if data.is_null() {
+            return Err("OCR bitmap buffer unavailable".into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, cap as usize) };
+        let start = (plane.StartIndex.max(0) as usize).min(bytes.len());
+        let res = fill(&mut bytes[start..], plane.Stride.max(0) as usize);
+        // Unlock before recognition reads the bitmap
+        let _ = reference.Close();
+        let _ = buf.Close();
+        res?;
+    }
+    Ok(bmp)
 }
 
 fn is_cjk(c: char) -> bool {
@@ -268,16 +290,17 @@ fn tidy_ocr_text(s: &str) -> String {
     LN.replace_all(&s, "In$1").into_owned()
 }
 
-/// Recognize an opaque BGRA image (tightly packed, w * 4 bytes per row).
+/// Recognize an opaque BGRA bitmap made by [`new_bitmap`].
 /// `lang` = "auto" picks Chinese or Japanese.
-pub fn ocr_bgra(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<(Vec<TextLine>, String), String> {
+pub fn ocr_bitmap(bmp: &SoftwareBitmap, lang: &str) -> Result<(Vec<TextLine>, String), String> {
     let installed = installed_languages();
     if installed.is_empty() {
         return Err(tr("系统未安装任何 OCR 语言包（设置 → 时间和语言 → 语言 → 添加语言并勾选“光学字符识别”）").into());
     }
-    let bmp = make_bitmap(bgra, w, h).map_err(|e| e.to_string())?;
+    let w = bmp.PixelWidth().map_err(|e| e.to_string())?.max(1) as u32;
+    let h = bmp.PixelHeight().map_err(|e| e.to_string())?.max(1) as u32;
     let run = |tag: &str| -> Option<Vec<TextLine>> {
-        let res = engine_for(tag)?.RecognizeAsync(&bmp).ok()?.join().ok()?;
+        let res = engine_for(tag)?.RecognizeAsync(bmp).ok()?.join().ok()?;
         Some(result_to_lines(&res, w, h))
     };
 
@@ -295,8 +318,8 @@ pub fn ocr_bgra(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<(Vec<TextLine
 
     if let Some(ja_tag) = &ja {
         // Start both recognizers before waiting on either: they run concurrently on the WinRT pool
-        let ja_op = engine_for(ja_tag).and_then(|e| e.RecognizeAsync(&bmp).ok());
-        let zh_op = zh.as_deref().and_then(engine_for).and_then(|e| e.RecognizeAsync(&bmp).ok());
+        let ja_op = engine_for(ja_tag).and_then(|e| e.RecognizeAsync(bmp).ok());
+        let zh_op = zh.as_deref().and_then(engine_for).and_then(|e| e.RecognizeAsync(bmp).ok());
         let ja_lines = ja_op.and_then(|op| op.join().ok()).map(|r| result_to_lines(&r, w, h));
         let zh_lines = zh_op.and_then(|op| op.join().ok()).map(|r| result_to_lines(&r, w, h));
         match (zh_lines, ja_lines) {
@@ -322,7 +345,7 @@ pub fn ocr_bgra(bgra: &[u8], w: u32, h: u32, lang: &str) -> Result<(Vec<TextLine
         }
     }
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| e.to_string())?;
-    let res = engine.RecognizeAsync(&bmp).and_then(|op| op.join()).map_err(|e| e.to_string())?;
+    let res = engine.RecognizeAsync(bmp).and_then(|op| op.join()).map_err(|e| e.to_string())?;
     Ok((result_to_lines(&res, w, h), "user".into()))
 }
 

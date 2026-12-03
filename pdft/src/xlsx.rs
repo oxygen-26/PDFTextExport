@@ -22,8 +22,8 @@ impl ExcelDoc {
     }
     pub fn value(&self, sheet: usize, col: u32, row: u32) -> String {
         let Some(ws) = self.book.get_sheet_collection().get(sheet) else { return String::new() };
-        let coord = format!("{}{}", col_letter(col), row);
-        ws.get_cell(coord.as_str()).map(|c| c.get_value().to_string()).unwrap_or_default()
+        // Numeric (col, row): no address string to build and parse for every visible cell every frame
+        ws.get_cell((col, row)).map(|c| c.get_value().into_owned()).unwrap_or_default()
     }
     pub fn sheet_index(&self, name: &str) -> Option<usize> {
         self.sheets.iter().position(|s| s == name)
@@ -155,5 +155,19 @@ mod tests {
         assert_eq!(as_number("0.5"), Some(0.5));
         assert_eq!(as_number("110101199001011234"), None);
         assert_eq!(as_number("12a"), None);
+    }
+
+    #[test]
+    fn value_by_col_row() {
+        let line = TextLine { text: "hello".into(), rect: Default::default(), source: TextSource::Native };
+        let path = std::env::temp_dir().join(format!("pdft_value_test_{}.xlsx", std::process::id()));
+        export_new(&path, &[(4, &line)]).unwrap();
+        let doc = load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Header row, then page / source / text in A2:C2 (col, row)
+        assert_eq!(doc.value(3, 3, 1), "");
+        assert_eq!(doc.value(0, 3, 2), "hello");
+        assert_eq!(doc.value(0, 1, 2), "5");
+        assert_eq!(doc.value(0, 2, 3), "");
     }
 }

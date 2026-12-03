@@ -2763,6 +2763,7 @@ dependencies = [
 name = "pdft"
 version = "1.0.9"
 dependencies = [
+ "bytemuck",
  "eframe",
  "memmap2",
  "pdfium-render",

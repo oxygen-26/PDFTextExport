@@ -106,6 +106,11 @@ fn wgpu_options() -> eframe::WgpuConfiguration {
     let mut cfg = eframe::WgpuConfiguration::default();
     if let WgpuSetup::CreateNew(setup) = &mut cfg.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12);
+        // Small allocator blocks: the default (Performance) reserves large GPU/upload heaps up front,
+        // ~155 MB of extra process commit for an app that holds only a few textures.
+        let base = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor =
+            Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..base(adapter) });
     }
     cfg
 }

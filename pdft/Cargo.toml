@@ -14,6 +14,7 @@ path = "src/main.rs"
 eframe = { version = "0.37.0", features = ["persistence"] }
 pdfium-render = "0.9.6"
 memmap2 = "0.9.12"
+bytemuck = { version = "1.25", features = ["extern_crate_alloc"] }
 regex = "1.13.2"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }

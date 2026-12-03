@@ -55,7 +55,17 @@ fn bind_pdfium() -> Result<Pdfium, String> {
         }
     }
     let path = dir.join("pdfium-8125.dll");
-    let has_valid = |p: &std::path::Path| std::fs::read(p).is_ok_and(|b| b == PDFIUM_DLL);
+    // Size first, then compare through a read-only mapping (no 7 MB heap copy on every start)
+    let has_valid = |p: &std::path::Path| {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1): no other process can write or replace it while it is mapped
+        let Ok(f) = std::fs::OpenOptions::new().read(true).share_mode(1).open(p) else { return false };
+        if f.metadata().map(|m| m.len()).ok() != Some(PDFIUM_DLL.len() as u64) {
+            return false;
+        }
+        // SAFETY: read-only view of a file nobody can write while it is open; dropped right here.
+        unsafe { memmap2::Mmap::map(&f) }.is_ok_and(|m| m[..] == *PDFIUM_DLL)
+    };
     if !has_valid(&path) {
         let tmp = dir.join(format!("pdfium-{}.tmp", std::process::id()));
         std::fs::write(&tmp, PDFIUM_DLL).map_err(|e| trf("无法写出 pdfium 组件: {}", &[&e]))?;
@@ -235,35 +245,48 @@ fn meaningful_chars(lines: &[TextLine]) -> usize {
     lines.iter().map(|l| l.text.chars().filter(|c| c.is_alphanumeric()).count()).sum()
 }
 
-/// Copy a bitmap's pixels into a tightly packed buffer (drops any row padding).
-fn packed_bytes(bmp: &PdfBitmap, bpp: usize) -> (Vec<u8>, u32, u32) {
-    let (w, h) = (bmp.width() as usize, bmp.height() as usize);
-    let raw = bmp.as_raw_bytes();
-    let row = w * bpp;
-    let stride = if h > 0 { raw.len() / h } else { row };
-    if stride == row {
-        return (raw, w as u32, h as u32);
+/// Pixel size of a page rendered `width` px wide, shrunk to fit `max_h` px tall
+/// (the same rounding pdfium-render applies to a target width + maximum height).
+fn fit_size(page: &PdfPage, width: i32, max_h: i32) -> (i32, i32) {
+    let (pw, ph) = (page.width().value.max(1.0), page.height().value.max(1.0));
+    let mut scale = width.max(1) as f32 / pw;
+    if ph * scale > max_h as f32 {
+        scale = max_h as f32 / ph;
     }
-    let mut out = Vec::with_capacity(row * h);
-    for r in raw.chunks_exact(stride) {
-        out.extend_from_slice(&r[..row]);
-    }
-    (out, w as u32, h as u32)
+    (((pw * scale).round() as i32).max(1), ((ph * scale).round() as i32).max(1))
 }
 
-/// Render a page for OCR; returns opaque BGRA pixels (the native pdfium layout, so no conversion pass).
-fn render_for_ocr(page: &PdfPage, settings: &OcrSettings) -> Result<(Vec<u8>, u32, u32), String> {
+/// Render a page as 32-bit pixels at exactly `w`×`h` into a caller-owned buffer of rows `stride`
+/// bytes apart, so the image is never copied out of a pdfium-owned bitmap.
+fn render_into(page: &PdfPage, cfg: PdfRenderConfig, w: i32, h: i32, buf: &mut [u8], stride: usize) -> Result<(), String> {
+    let fail = |e: PdfiumError| trf("渲染失败: {}", &[&(format!("{:?}", e))]);
+    let cfg = cfg.set_target_width(w).set_target_height(h).set_format(PdfBitmapFormat::BGRA);
+    let row = w as usize * 4;
+    if stride == row {
+        let mut bmp = PdfBitmap::from_bytes(w, h, PdfBitmapFormat::BGRA, buf).map_err(fail)?;
+        return page.render_into_bitmap_with_config(&mut bmp, &cfg).map_err(fail);
+    }
+    // Padded rows (not expected for 32-bit pixels): render tightly packed, then copy row by row
+    let mut tmp = vec![0u8; row * h as usize];
+    {
+        let mut bmp = PdfBitmap::from_bytes(w, h, PdfBitmapFormat::BGRA, &mut tmp).map_err(fail)?;
+        page.render_into_bitmap_with_config(&mut bmp, &cfg).map_err(fail)?;
+    }
+    for (dst, src) in buf.chunks_mut(stride).zip(tmp.chunks_exact(row)) {
+        dst[..row].copy_from_slice(src);
+    }
+    Ok(())
+}
+
+/// Render a page for OCR straight into the OCR bitmap (opaque BGRA, pdfium's native layout).
+fn render_for_ocr(page: &PdfPage, settings: &OcrSettings) -> Result<ocr::Bitmap, String> {
     let max_dim = ocr::max_image_dimension() as f32;
     let (wpt, hpt) = (page.width().value.max(1.0), page.height().value.max(1.0));
     let scale = (settings.dpi as f32 / 72.0).min(max_dim / wpt).min(max_dim / hpt);
     let width = (wpt * scale).floor().max(16.0) as i32;
-    let cfg = PdfRenderConfig::new()
-        .set_target_width(width)
-        .set_maximum_height(max_dim as i32)
-        .set_format(PdfBitmapFormat::BGRA)
-        .render_form_data(true);
-    let bmp = page.render_with_config(&cfg).map_err(|e| trf("渲染失败: {}", &[&(format!("{:?}", e))]))?;
-    Ok(packed_bytes(&bmp, 4))
+    let (w, h) = fit_size(page, width, max_dim as i32);
+    let cfg = PdfRenderConfig::new().render_form_data(true);
+    ocr::new_bitmap(w as u32, h as u32, |buf, stride| render_into(page, cfg, w, h, buf, stride))
 }
 
 /// Combine an OCR result with the page's native text
@@ -287,7 +310,7 @@ fn finish_ocr(
 enum Prepared {
     Done(Vec<TextLine>, Option<String>, Option<String>),
     /// The page needs OCR on this bitmap
-    NeedOcr { native: Vec<TextLine>, bgra: Vec<u8>, w: u32, h: u32 },
+    NeedOcr { native: Vec<TextLine>, bmp: ocr::Bitmap },
 }
 
 /// Native extraction + (if needed) OCR render. Only this part needs pdfium.
@@ -307,7 +330,7 @@ fn prepare_page(doc: &PdfDocument, index: usize, settings: &OcrSettings, force_o
         return Prepared::Done(native, None, None);
     }
     match render_for_ocr(&page, settings) {
-        Ok((bgra, w, h)) => Prepared::NeedOcr { native, bgra, w, h },
+        Ok(bmp) => Prepared::NeedOcr { native, bmp },
         Err(e) => Prepared::Done(native, None, Some(e)),
     }
 }
@@ -322,25 +345,25 @@ fn process_page(
 ) -> (Vec<TextLine>, Option<String>, Option<String>) {
     match prepare_page(doc, index, settings, force_ocr) {
         Prepared::Done(l, lang, note) => (l, lang, note),
-        Prepared::NeedOcr { native, bgra, w, h } => finish_ocr(native, ocr::ocr_bgra(&bgra, w, h, &settings.lang)),
+        Prepared::NeedOcr { native, bmp } => finish_ocr(native, ocr::ocr_bitmap(&bmp, &settings.lang)),
     }
 }
 
 fn render_page(doc: &PdfDocument, index: usize, width: u32) -> Option<egui::ColorImage> {
     let page = doc.pages().get(index as PdfPageIndex).ok()?;
+    let (w, h) = fit_size(&page, width as i32, 8000);
     let cfg = PdfRenderConfig::new()
-        .set_target_width(width as i32)
-        .set_maximum_height(8000)
-        .set_format(PdfBitmapFormat::BGRA)
         // pdfium writes RGBA directly, so pixels map 1:1 onto Color32
         .set_reverse_byte_order(true)
         .render_form_data(true)
         .render_annotations(true);
-    let bmp = page.render_with_config(&cfg).ok()?;
-    let (rgba, w, h) = packed_bytes(&bmp, 4);
-    drop(bmp);
-    // One pass straight into Color32 (the page is painted on an opaque white background)
-    let pixels = rgba.chunks_exact(4).map(|p| egui::Color32::from_rgb(p[0], p[1], p[2])).collect();
+    // pdfium renders straight into the texture's pixel buffer: one full-size image instead of three
+    let mut pixels: Vec<egui::Color32> = bytemuck::zeroed_vec(w as usize * h as usize);
+    render_into(&page, cfg, w, h, bytemuck::cast_slice_mut(&mut pixels), w as usize * 4).ok()?;
+    // The page is painted on an opaque white background
+    for px in &mut pixels {
+        *px = egui::Color32::from_rgb(px.r(), px.g(), px.b());
+    }
     Some(egui::ColorImage::new([w as usize, h as usize], pixels))
 }
 
@@ -356,9 +379,7 @@ struct OcrJob {
     doc_id: u64,
     page: usize,
     native: Vec<TextLine>,
-    bgra: Vec<u8>,
-    w: u32,
-    h: u32,
+    bmp: ocr::Bitmap,
     lang: String,
 }
 
@@ -380,9 +401,9 @@ fn spawn_ocr(evt_tx: Sender<Evt>, done_tx: Sender<Cmd>, ctx: egui::Context) -> S
             ocr::init_thread();
             while let Ok(msg) = rx.recv() {
                 let evt = match msg {
-                    OcrMsg::Job(OcrJob { doc_id, page, native, bgra, w, h, lang }) => {
-                        let res = ocr::ocr_bgra(&bgra, w, h, &lang);
-                        drop(bgra);
+                    OcrMsg::Job(OcrJob { doc_id, page, native, bmp, lang }) => {
+                        let res = ocr::ocr_bitmap(&bmp, &lang);
+                        drop(bmp);
                         let _ = done_tx.send(Cmd::OcrDone);
                         let (lines, ocr_lang, note) = finish_ocr(native, res);
                         Evt::Page { doc_id, page, lines, ocr_lang, note }
@@ -573,9 +594,8 @@ pub fn spawn(ctx: egui::Context) -> Worker {
                                 send(evt);
                             }
                         }
-                        Prepared::NeedOcr { native, bgra, w, h } => {
-                            st.deferred =
-                                Some(OcrJob { doc_id, page, native, bgra, w, h, lang: st.settings.lang.clone() });
+                        Prepared::NeedOcr { native, bmp } => {
+                            st.deferred = Some(OcrJob { doc_id, page, native, bmp, lang: st.settings.lang.clone() });
                         }
                     }
                 }
@@ -611,10 +631,12 @@ mod tests {
                 Evt::Opened { sizes, .. } => {
                     total = sizes.len();
                     // A zoom gesture: several sizes for the same page should coalesce
-                    for width in [400, 800, 1200, 1600] {
+                    // (PDFT_RENDER_W=<px> stands in for a deep zoom)
+                    let big = std::env::var("PDFT_RENDER_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1600);
+                    for width in [400, 800, 1200, big] {
                         w.tx.send(Cmd::Render { page: 0, width, prefetch: false }).unwrap();
                     }
-                    w.tx.send(Cmd::Render { page: 1, width: 1600, prefetch: true }).unwrap();
+                    w.tx.send(Cmd::Render { page: 1, width: big, prefetch: true }).unwrap();
                 }
                 Evt::Rendered { page, width, image, .. } => {
                     if page == 8 {
@@ -643,7 +665,8 @@ mod tests {
         }
         println!("{pages}/{total} pages ({ocr_pages} OCR) in {:?}; renders {renders:?}", t0.elapsed());
         assert_eq!(pages, total, "every page must be reported before Finished");
-        assert!(renders.contains(&(0, 1600)));
+        let big = std::env::var("PDFT_RENDER_W").ok().and_then(|v| v.parse().ok()).unwrap_or(1600);
+        assert!(renders.contains(&(0, big)));
     }
 
     /// Needs samples: native.pdf / scan.pdf in PDFT_SAMPLE_DIR
