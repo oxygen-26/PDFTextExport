@@ -117,7 +117,7 @@ impl App {
             let tabs_w: f32 = ui.ctx().data(|d| d.get_temp(width_id)).unwrap_or(260.0);
             let win_center = ui.ctx().content_rect().center().x;
             // Keep at least some room for the file name on the left before centering wins
-            let min_left = left_x + if self.pdf_path.is_some() { 160.0 } else { 0.0 };
+            let min_left = left_x + if self.pdf_path.is_some() || self.target.is_some() { 160.0 } else { 0.0 };
             let tabs_left = (win_center - tabs_w / 2.0).max(min_left).min(right_x - tabs_w).max(left_x);
             let tabs_rect = Rect::from_x_y_ranges(tabs_left..=tabs_left + tabs_w, full.y_range());
             let drawn = ui
@@ -152,7 +152,8 @@ impl App {
         let name_rect = Rect::from_x_y_ranges(left_x..=name_right.max(left_x), full.y_range());
         ui.scope_builder(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
             let progress_w = if self.processing { 108.0 } else { 0.0 };
-            if let Some(path) = &self.pdf_path {
+            // The PDF names the session; with only a Word/Excel document open, show that instead
+            if let Some(path) = self.pdf_path.as_deref().or_else(|| self.target.as_ref().map(|t| t.path())) {
                 // Not a hole: the name stays part of the draggable caption
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - progress_w).max(0.0));

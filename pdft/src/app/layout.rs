@@ -11,7 +11,7 @@ impl App {
         if modal_open {
             return;
         }
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
+        if !self.pages.is_empty() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::F)) {
             self.prefs.show_text_panel = true;
             self.focus_search = true;
             return;
@@ -97,7 +97,9 @@ impl App {
                 let row_h = ui.spacing().interact_size.y;
                 ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), row_h), Layout::right_to_left(Align::Center), |ui| {
                     // Fill direction only matters when several lines are paired with one start position
-                    if self.target.is_some() && (self.selected.len() > 1 || (self.pending_target.is_some() && self.active.is_none())) {
+                    // An edited single-line selection can become several lines too
+                    let multi_line = self.selected.len() > 1 || (self.selection_dirty && self.selection_text.contains('\n'));
+                    if self.target.is_some() && (multi_line || (self.pending_target.is_some() && self.active.is_none())) {
                         segmented(
                             ui,
                             "fill_dir",

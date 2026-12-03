@@ -70,9 +70,20 @@ impl App {
             icons::show(ui, Icon::Alert, 16.0, p.warn).on_hover_text(note);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if icons::button(ui, Icon::Scan, tr("本页强制 OCR")).clicked() {
+            let ocr = icons::button(ui, Icon::Scan, tr("本页强制 OCR（右键：重新提取原生文字）"));
+            if ocr.clicked() {
                 self.reprocess(vec![self.current], true);
             }
+            ocr.context_menu(|ui| {
+                if ui.button(tr("本页强制 OCR")).clicked() {
+                    self.reprocess(vec![self.current], true);
+                    ui.close();
+                }
+                if ui.button(tr("本页重新提取（优先原生文字）")).clicked() {
+                    self.reprocess(vec![self.current], false);
+                    ui.close();
+                }
+            });
         });
     }
 

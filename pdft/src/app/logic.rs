@@ -146,10 +146,14 @@ impl App {
             && let Some(key) = self.target.as_ref().map(|t| template_key(t.path()))
             && let Some(tp) = self.prefs.target_templates.get(&key).cloned()
         {
-            if tp.is_file() && self.load_template(&tp).is_ok() {
-                self.toast(trf("已自动套用模板：{}", &[&file_name(&tp)]), false, self.frame_now);
-            } else {
+            if !tp.is_file() {
+                // The paired template is gone: forget the pairing
                 self.prefs.target_templates.remove(&key);
+            } else {
+                match self.load_template(&tp) {
+                    Ok(()) => self.toast(trf("已自动套用模板：{}", &[&file_name(&tp)]), false, self.frame_now),
+                    Err(e) => self.toast(trf("自动套用模板失败：{}", &[&e]), true, self.frame_now),
+                }
             }
         }
         Ok(())
@@ -778,7 +782,10 @@ impl App {
         self.active = None;
         self.pending_target = None;
         self.normalize_mapping_kinds();
-        if !self.pages.is_empty() {
+        if self.processing {
+            // Text is still arriving: run the rules once extraction finishes, not on partial text
+            self.pending_rules = self.mappings.iter().any(|m| !m.rule.trim().is_empty());
+        } else if !self.pages.is_empty() {
             self.apply_rules();
         }
         self.remember_template(p);

@@ -161,6 +161,7 @@ impl App {
         // Excel has a single mapping kind, so its type column carries no information
         let show_kind = excel != Some(true);
         let show_rule = self.prefs.show_rules || self.mappings.iter().any(|m| !m.rule.trim().is_empty());
+        let mut rule_focused = false;
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let avail = ui.available_width();
             let fixed = 82.0 + if show_kind { 116.0 } else { 0.0 };
@@ -296,6 +297,7 @@ impl App {
                             re_edit = re_edit.text_color(p.muted);
                         }
                         let rr = ui.add(re_edit);
+                        rule_focused |= rr.has_focus();
                         if rule_err {
                             ui.painter().rect_stroke(rr.rect, CornerRadius::same(8), Stroke::new(1.2, p.err), StrokeKind::Inside);
                             rr.on_hover_text(tr("正则格式有误"));
@@ -335,6 +337,10 @@ impl App {
                 }
             });
         });
+        // Keep the rule column while a rule is being edited, even after its last rule is emptied
+        if rule_focused {
+            self.prefs.show_rules = true;
+        }
         if let Some(tgt) = jump_to_target
             && let Some(Target::Excel { doc, sheet, .. }) = &mut self.target
             && let Some((s, _, _)) = doc.resolve(&tgt, *sheet)
