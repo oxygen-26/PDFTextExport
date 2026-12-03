@@ -186,6 +186,7 @@ fn visuals(dark: bool, ppp: f32) -> Visuals {
     v.text_cursor.blink = true;
     v.text_cursor.preview = true;
     v.hyperlink_color = p.accent;
+    v.interact_cursor = Some(egui::CursorIcon::PointingHand);
     v.slider_trailing_fill = true;
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
