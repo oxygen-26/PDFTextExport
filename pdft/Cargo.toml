@@ -1,6 +1,6 @@
 [package]
 name = "pdft"
-version = "1.0.11"
+version = "1.0.12"
 edition = "2024"
 description = "PDF Text Export：PDF 文字提取 / OCR / 填充到 Word、Excel"
 license = "MIT"
