@@ -2763,7 +2763,7 @@ dependencies = [
 
 [[package]]
 name = "pdft"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "bytemuck",
  "eframe",
