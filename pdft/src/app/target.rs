@@ -10,7 +10,7 @@ impl App {
                 ui,
                 Icon::Table,
                 tr("打开或拖拽目标文档"),
-                tr("支持 .docx / .xlsx / .xlsm，支持直接拖拽到窗口"),
+                "",
                 tr("打开 Word / Excel"),
                 |app| {
                     if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {

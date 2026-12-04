@@ -1,5 +1,5 @@
 //! PDF worker thread: open docs, extract text per page (OCR if needed), render previews on demand.
-use crate::model::{NormRect, OcrMode, OcrSettings, TextLine, TextSource};
+use crate::model::{NormRect, OcrSettings, TextLine, TextSource};
 use crate::ocr;
 use eframe::egui;
 use pdfium_render::prelude::*;
@@ -320,12 +320,7 @@ fn prepare_page(doc: &PdfDocument, index: usize, settings: &OcrSettings, force_o
         Err(e) => return Prepared::Done(vec![], None, Some(trf("读取页面失败: {}", &[&(format!("{:?}", e))]))),
     };
     let native = if force_ocr { vec![] } else { extract_native(&page) };
-    let want_ocr = force_ocr
-        || match settings.mode {
-            OcrMode::Always => true,
-            OcrMode::Never => false,
-            OcrMode::Auto => meaningful_chars(&native) < 6,
-        };
+    let want_ocr = force_ocr || meaningful_chars(&native) < 6;
     if !want_ocr {
         return Prepared::Done(native, None, None);
     }
@@ -609,16 +604,13 @@ pub fn spawn(ctx: egui::Context) -> Worker {
 mod tests {
     use super::*;
     /// Whole worker pipeline on a real file:
-    /// PDFT_SAMPLE_PDF=<file> [PDFT_OCR=always] cargo test --release worker_pipeline -- --ignored --nocapture
+    /// PDFT_SAMPLE_PDF=<file> cargo test --release worker_pipeline -- --ignored --nocapture
     #[test]
     #[ignore]
     fn worker_pipeline() {
         use std::time::{Duration, Instant};
         let path = PathBuf::from(std::env::var("PDFT_SAMPLE_PDF").unwrap());
-        let mut settings = OcrSettings::default();
-        if std::env::var("PDFT_OCR").as_deref() == Ok("always") {
-            settings.mode = OcrMode::Always;
-        }
+        let settings = OcrSettings::default();
         let w = spawn(egui::Context::default());
         w.tx.send(Cmd::SetOcr(settings)).unwrap();
         let t0 = Instant::now();

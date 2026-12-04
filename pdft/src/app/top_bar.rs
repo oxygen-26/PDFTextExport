@@ -178,7 +178,7 @@ impl App {
         });
         self.caption = (bar, holes);
         if self.prefs.ocr != before && !self.pages.is_empty() {
-            let only_dpi = self.prefs.ocr.mode == before.mode && self.prefs.ocr.lang == before.lang;
+            let only_dpi = self.prefs.ocr.lang == before.lang;
             if only_dpi {
                 let _ = self.worker.tx.send(Cmd::SetOcr(self.prefs.ocr.clone()));
             } else {
@@ -274,20 +274,6 @@ impl App {
                     ui.add_space(10.0);
 
                     settings_section(ui, "OCR", dark, |ui| {
-                        ui.horizontal(|ui| {
-                            setting_label(ui, tr("模式"));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                segmented(
-                                    ui,
-                                    "ocr_mode",
-                                    &mut self.prefs.ocr.mode,
-                                    &[(OcrMode::Auto, None, tr("自动")), (OcrMode::Always, None, tr("总是")), (OcrMode::Never, None, tr("不使用"))],
-                                    false,
-                                    dark,
-                                );
-                            });
-                        });
-                        ui.separator();
                         setting_label(ui, tr("识别语言"));
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);

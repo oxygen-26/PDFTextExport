@@ -38,19 +38,9 @@ pub struct TextLine {
     pub source: TextSource,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OcrMode {
-    /// OCR only when the page has no text
-    Auto,
-    /// Always OCR
-    Always,
-    /// Never OCR
-    Never,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OcrSettings {
-    pub mode: OcrMode,
     /// "auto" or a language tag, e.g. "zh-Hans-CN" / "ja" / "en-US"
     pub lang: String,
     /// OCR render DPI
@@ -59,7 +49,7 @@ pub struct OcrSettings {
 
 impl Default for OcrSettings {
     fn default() -> Self {
-        Self { mode: OcrMode::Auto, lang: "auto".into(), dpi: 300 }
+        Self { lang: "auto".into(), dpi: 300 }
     }
 }
 
@@ -290,5 +280,11 @@ mod tests {
         let old_json = r#"{"name":"legacy","mappings":[]}"#;
         let t: Template = serde_json::from_str(old_json).unwrap();
         assert!(t.font.is_none());
+
+        // Legacy OcrSettings containing removed `mode` field must deserialize cleanly
+        let old_ocr = r#"{"mode":"Never","lang":"ja","dpi":250}"#;
+        let ocr: OcrSettings = serde_json::from_str(old_ocr).unwrap();
+        assert_eq!(ocr.lang, "ja");
+        assert_eq!(ocr.dpi, 250);
     }
 }

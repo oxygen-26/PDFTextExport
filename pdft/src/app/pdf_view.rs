@@ -457,12 +457,14 @@ impl App {
                 icons::paint(ui.painter(), r.shrink(18.0), icon, p.accent);
                 ui.add_space(16.0);
                 ui.label(RichText::new(title).size(16.0).strong().color(ui.visuals().strong_text_color()));
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(RichText::new(subtitle).size(12.5).color(p.muted))
-                        .wrap()
-                        .selectable(false),
-                );
+                if !subtitle.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(subtitle).size(12.5).color(p.muted))
+                            .wrap()
+                            .selectable(false),
+                    );
+                }
                 ui.add_space(18.0);
                 if button(ui, Some(Icon::Folder), button_label, Btn::Primary, dark).clicked() {
                     on_click(self);
@@ -490,7 +492,7 @@ impl App {
                     ui,
                     Icon::File,
                     tr("1. 打开或拖拽 PDF 文件"),
-                    tr("提取 PDF 中的文字（扫描件自动 OCR） · Ctrl+O"),
+                    "",
                     tr("打开 PDF"),
                     |app| {
                         if let Some(f) = app.dialog().add_filter("PDF", &["pdf"]).pick_file() {
@@ -505,7 +507,7 @@ impl App {
                     ui,
                     Icon::Table,
                     tr("2. 打开或拖拽要填写的 Word / Excel"),
-                    tr("支持 .docx / .xlsx / .xlsm，也可拖入模板 .json"),
+                    "",
                     tr("打开 Word / Excel"),
                     |app| {
                         if let Some(f) = app.dialog().add_filter("Word / Excel", &["docx", "xlsx", "xlsm"]).pick_file() {
