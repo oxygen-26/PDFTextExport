@@ -29,6 +29,87 @@ pub(super) fn reveal(p: &Path) {
     let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", p.display())).spawn();
 }
 
+/// Enumerate installed Windows font family names (deduplicated, excluding `@` vertical fonts).
+pub(super) fn installed_font_families() -> &'static [String] {
+    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        use std::collections::BTreeSet;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::Graphics::Gdi::{
+            DEFAULT_CHARSET, EnumFontFamiliesExW, GetDC, LOGFONTW, ReleaseDC, TEXTMETRICW,
+        };
+
+        unsafe extern "system" fn enum_proc(
+            lpelfe: *const LOGFONTW,
+            _lpntme: *const TEXTMETRICW,
+            _font_type: u32,
+            lparam: LPARAM,
+        ) -> i32 {
+            if lpelfe.is_null() || lparam.0 == 0 {
+                return 1;
+            }
+            let set = unsafe { &mut *(lparam.0 as *mut BTreeSet<String>) };
+            let raw = unsafe { &(*lpelfe).lfFaceName };
+            let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            if len > 0 {
+                let name = String::from_utf16_lossy(&raw[..len]);
+                if !name.is_empty() && !name.starts_with('@') {
+                    set.insert(name);
+                }
+            }
+            1
+        }
+
+        let mut set = BTreeSet::new();
+        unsafe {
+            let hdc = GetDC(None);
+            if !hdc.is_invalid() {
+                let mut lf = LOGFONTW::default();
+                lf.lfCharSet = DEFAULT_CHARSET;
+                let ptr = &mut set as *mut BTreeSet<String> as isize;
+                EnumFontFamiliesExW(hdc, &lf, Some(enum_proc), LPARAM(ptr), 0);
+                ReleaseDC(None, hdc);
+            }
+        }
+        // Surface common Office / CJK fonts that are installed at the top, followed by the rest alphabetically
+        const PREFERRED: &[&str] = &[
+            "宋体",
+            "微软雅黑",
+            "黑体",
+            "仿宋",
+            "楷体",
+            "等线",
+            "SimSun",
+            "Microsoft YaHei",
+            "SimHei",
+            "FangSong",
+            "KaiTi",
+            "DengXian",
+            "游ゴシック",
+            "游明朝",
+            "メイリオ",
+            "ＭＳ Ｐゴシック",
+            "ＭＳ 明朝",
+            "Yu Gothic",
+            "Yu Mincho",
+            "Meiryo",
+            "Calibri",
+            "Arial",
+            "Times New Roman",
+            "Aptos",
+            "Segoe UI",
+        ];
+        let mut out = Vec::with_capacity(set.len());
+        for &pref in PREFERRED {
+            if set.remove(pref) {
+                out.push(pref.to_string());
+            }
+        }
+        out.extend(set);
+        out
+    })
+}
+
 pub(super) fn map_edited_lines_to_sources(keys: &[(usize, usize)], edited_text: &str) -> Vec<(Vec<(usize, usize)>, String)> {
     let edited: Vec<String> = edited_text.split('\n').map(|s| s.to_string()).collect();
     if edited.len() == keys.len() {

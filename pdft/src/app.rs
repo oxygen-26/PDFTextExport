@@ -40,6 +40,8 @@ struct Prefs {
     recent_templates: Vec<PathBuf>,
     /// Target document path -> template last used with it (auto-applied on open), oldest first
     target_templates: indexmap::IndexMap<String, PathBuf>,
+    /// Font override when filling Word / Excel (default: follow target document format)
+    fill_font: FillFont,
 }
 
 impl Default for Prefs {
@@ -58,6 +60,7 @@ impl Default for Prefs {
             show_rules: false,
             recent_templates: Vec::new(),
             target_templates: indexmap::IndexMap::new(),
+            fill_font: FillFont::default(),
         }
     }
 }
@@ -516,7 +519,7 @@ mod tests {
         }
         // Test Excel Split view with hovered cell preview
         let tmp_xlsx = std::env::temp_dir().join("pdft_smoke_test.xlsx");
-        let _ = crate::xlsx::export_new(&tmp_xlsx, &[]);
+        let _ = crate::xlsx::export_new(&tmp_xlsx, &[], &FillFont::default());
         if let Ok(doc) = crate::xlsx::load(&tmp_xlsx) {
             app.target = Some(Target::Excel { path: tmp_xlsx.clone(), doc, sheet: 0 });
             app.tab = CenterTab::Split;
@@ -533,7 +536,7 @@ mod tests {
             text: "{{姓名}} 测试".into(),
             rect: NormRect::default(),
             source: TextSource::Native,
-        })]);
+        })], &FillFont::default());
         if let Ok(mut doc) = crate::docx::load(&tmp_docx) {
             doc.blocks.push(Block::Table(vec![
                 vec!["A1".into(), "B1".into()],
@@ -563,11 +566,13 @@ mod tests {
         app.target = None;
         app.selected.clear();
         app.toasts.push(Toast { text: "ok".into(), err: false, until: 1e9, out: Some(PathBuf::from("out.xlsx")) });
+        app.prefs.fill_font = FillFont { custom: true, name: "宋体".into(), size: Some(10.5) };
         for (w, h) in [(1280.0_f32, 800.0_f32), (420.0, 300.0)] {
             let mut raw = egui::RawInput::default();
             raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h)));
             let mut out = ctx.run_ui(raw, |ui| app.draw_ui(ui));
             out.textures_delta.clear();
         }
+        assert!(!installed_font_families().is_empty());
     }
 }

@@ -64,6 +64,7 @@ impl App {
             } else {
                 chip_toggle(ui, &mut self.prefs.show_rules, ".*", tr("显示提取规则（正则）列"));
             }
+            self.fill_font_button(ui);
             let clear_btn = ui
                 .add_enabled_ui(!self.mappings.is_empty(), |ui| icons::button(ui, Icon::Trash, tr("清空")))
                 .inner;
@@ -366,5 +367,229 @@ impl App {
                 a => a,
             };
         }
+    }
+
+    fn fill_font_button(&mut self, ui: &mut egui::Ui) {
+        let dark = self.prefs.dark;
+        let p = palette(dark);
+        let ctx = ui.ctx().clone();
+        let ppp = ctx.pixels_per_point();
+        let btn_id = ui.scope_id().with("fill_font_btn");
+        let popup_open = egui::Popup::is_id_open(&ctx, btn_id.with("popup"));
+        let summary = self.prefs.fill_font.summary();
+        let custom_active = summary.is_some();
+        let tip = match &summary {
+            Some(s) => trf("填入字体：{}", &[s]),
+            None => tr("填入字体：跟随目标文档格式").to_string(),
+        };
+        let show_text = ui.available_width() >= 420.0;
+        let resp = if !show_text {
+            icons::button_active(ui, btn_id, Icon::Font, custom_active || popup_open, &tip)
+        } else {
+            let label = summary.as_deref().unwrap_or(tr("跟随格式"));
+            let active = custom_active || popup_open;
+            let fg = if active { p.accent } else { ui.visuals().text_color() };
+            let hl = theme::hairline(ppp);
+            let font = theme::font(12.5, ppp);
+            let mut job = LayoutJob::simple_singleline(label.to_string(), font, fg);
+            job.wrap = egui::text::TextWrapping {
+                max_width: 112.0,
+                max_rows: 1,
+                break_anywhere: true,
+                overflow_character: Some('…'),
+            };
+            let galley = ui.painter().layout_job(job);
+            let w = (26.0 + galley.size().x + 8.0).min(148.0);
+            let h = ui.spacing().interact_size.y;
+            let (_, rect) = ui.allocate_space(egui::vec2(w, h));
+            let resp = ui.interact(rect, btn_id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let bg = if active {
+                if resp.hovered() { p.accent_soft.lerp_to_gamma(p.accent, 0.14) } else { p.accent_soft }
+            } else if resp.is_pointer_button_down_on() {
+                ui.visuals().widgets.active.weak_bg_fill
+            } else if resp.hovered() {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            } else {
+                ui.visuals().widgets.inactive.weak_bg_fill
+            };
+            let stroke_col = if active { p.accent.gamma_multiply(0.38) } else { p.border };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+            ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(hl, stroke_col), StrokeKind::Inside);
+            let ic_r = Rect::from_center_size(egui::pos2(rect.left() + 14.0, rect.center().y), Vec2::splat(14.0));
+            icons::paint(ui.painter(), ic_r, Icon::Font, fg);
+            ui.painter().galley(egui::pos2(rect.left() + 24.0, rect.center().y - galley.size().y / 2.0), galley, fg);
+            resp.on_hover_text(&tip)
+        };
+
+        let popup_frame = egui::Frame::new()
+            .fill(p.canvas)
+            .stroke(Stroke::new(theme::hairline(ppp), if dark { Color32::from_rgb(54, 54, 62) } else { p.border }))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(ctx.global_style().visuals.window_shadow)
+            .inner_margin(egui::Margin::same(12));
+        egui::Popup::from_toggle_button_response(&resp)
+            .layout(Layout::top_down_justified(Align::Min))
+            .align(egui::RectAlign::TOP_START)
+            .gap(6.0)
+            .frame(popup_frame)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(316.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.horizontal(|ui| {
+                    icons::show(ui, Icon::Font, 15.0, p.accent);
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(tr("填入字体")).size(14.5).strong().color(ui.visuals().strong_text_color()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::small_button(ui, Icon::Close, tr("关闭")).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                segmented_fill(
+                    ui,
+                    "map_fill_font_mode",
+                    &mut self.prefs.fill_font.custom,
+                    &[(false, None, tr("跟随目标格式")), (true, None, tr("自定义字体"))],
+                    dark,
+                );
+                if !self.prefs.fill_font.custom {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tr("保留目标文档原有字体与字号；空白位置自动继承周边格式。"))
+                                .small()
+                                .color(p.muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    self.fill_font_custom_inputs(ui, "map_font");
+                }
+            });
+    }
+
+    pub(super) fn fill_font_custom_inputs(&mut self, ui: &mut egui::Ui, id_prefix: &str) {
+        let dark = self.prefs.dark;
+        let p = palette(dark);
+        let ppp = ui.ctx().pixels_per_point();
+
+        // 1. Font family
+        ui.horizontal(|ui| {
+            setting_label(ui, tr("字体"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.prefs.fill_font.name.trim().is_empty() {
+                    if ui.add(egui::Button::new(RichText::new(tr("跟随目标")).small().color(p.muted)).frame(false)).clicked() {
+                        self.prefs.fill_font.name.clear();
+                    }
+                } else {
+                    ui.label(RichText::new(tr("沿用目标字体")).small().color(p.muted));
+                }
+            });
+        });
+        ui.add(
+            singleline_edit(&mut self.prefs.fill_font.name)
+                .hint_text(tr("输入或选择字体（留空跟随目标）"))
+                .desired_width(f32::INFINITY),
+        );
+
+        let all_fonts = installed_font_families();
+        if !all_fonts.is_empty() {
+            let cur_trimmed = self.prefs.fill_font.name.trim().to_string();
+            let exact = !cur_trimmed.is_empty() && all_fonts.iter().any(|f| f.eq_ignore_ascii_case(&cur_trimmed));
+            let q_lower = cur_trimmed.to_lowercase();
+            let filtered: Vec<&String> = if cur_trimmed.is_empty() || exact {
+                all_fonts.iter().collect()
+            } else {
+                all_fonts.iter().filter(|f| f.to_lowercase().contains(&q_lower)).collect()
+            };
+            inset_frame(ui, &p).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if filtered.is_empty() {
+                    ui.label(RichText::new(tr("未匹配到系统字体，将直接使用输入的名称")).small().color(p.muted));
+                } else {
+                    let row_h = 24.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt((id_prefix, "font_list"))
+                        .max_height(128.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let w = ui.available_width();
+                            for idx in range {
+                                let name = filtered[idx];
+                                let sel = !cur_trimmed.is_empty() && name.eq_ignore_ascii_case(&cur_trimmed);
+                                let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), Sense::click());
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if sel {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(6), p.accent_soft);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(6), p.hover);
+                                }
+                                let col = if sel { p.accent } else { ui.visuals().text_color() };
+                                let mut job = LayoutJob::simple_singleline(name.clone(), theme::font(12.5, ppp), col);
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: (w - 30.0).max(20.0),
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let g = ui.painter().layout_job(job);
+                                ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, col);
+                                if sel {
+                                    let ic = Rect::from_center_size(egui::pos2(rect.right() - 12.0, rect.center().y), Vec2::splat(13.0));
+                                    icons::paint(ui.painter(), ic, Icon::Check, p.accent);
+                                }
+                                if resp.clicked() {
+                                    self.prefs.fill_font.name = name.clone();
+                                }
+                            }
+                        });
+                }
+            });
+        }
+
+        // 2. Font size
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            setting_label(ui, tr("字号"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                match self.prefs.fill_font.effective_size() {
+                    Some(pt) => {
+                        badge(ui, &format!("{} pt", format_pt(pt)), p.accent);
+                    }
+                    None => {
+                        ui.label(RichText::new(tr("沿用目标字号")).small().color(p.muted));
+                    }
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+            if choice_chip(ui, self.prefs.fill_font.size.is_none(), tr("跟随目标"), false, dark).clicked() {
+                self.prefs.fill_font.size = None;
+            }
+            for &sz in &[9.0_f32, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0, 22.0] {
+                let sel = self.prefs.fill_font.size.is_some_and(|s| (s - sz).abs() < 0.05);
+                if choice_chip(ui, sel, &format_pt(sz), false, dark).clicked() {
+                    self.prefs.fill_font.size = Some(sz);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("自定义字号")).small().color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut pt = self.prefs.fill_font.size.unwrap_or(10.5);
+                let resp = ui.add(
+                    egui::DragValue::new(&mut pt)
+                        .range(6.0..=72.0)
+                        .speed(0.5)
+                        .max_decimals(1)
+                        .suffix(" pt"),
+                );
+                if resp.changed() {
+                    self.prefs.fill_font.size = Some((pt * 2.0).round() / 2.0);
+                }
+            });
+        });
     }
 }

@@ -1,6 +1,6 @@
 //! Word (.docx) preview and fill. Edits OOXML directly to keep formatting.
 use crate::i18n::{tr, trf};
-use crate::model::{FillKind, Mapping, TextLine, TextSource, parse_para_target, parse_table_target};
+use crate::model::{FillFont, FillKind, Mapping, TextLine, TextSource, parse_para_target, parse_table_target};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -725,8 +725,322 @@ fn plain_with_separators(xml: &str) -> String {
 
 // ---------- Write ----------
 
+fn split_segs_at(segs: &[(String, bool)], byte_pos: usize) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let mut acc = 0usize;
+    for (text, rep) in segs {
+        let end = acc + text.len();
+        if end <= byte_pos {
+            left.push((text.clone(), *rep));
+        } else if acc >= byte_pos {
+            right.push((text.clone(), *rep));
+        } else {
+            let cut = byte_pos - acc;
+            if cut > 0 {
+                left.push((text[..cut].to_string(), *rep));
+            }
+            if cut < text.len() {
+                right.push((text[cut..].to_string(), *rep));
+            }
+        }
+        acc = end;
+    }
+    (left, right)
+}
+
+fn segs_text(segs: &[(String, bool)]) -> String {
+    let mut s = String::new();
+    for (t, _) in segs {
+        s.push_str(t);
+    }
+    s
+}
+
+/// Find the innermost enclosing `<w:r>` containing `start..end` and return its direct `<w:rPr>` (or `""`).
+fn enclosing_run_rpr<'a>(xml: &'a str, start: usize, end: usize) -> Option<&'a str> {
+    let mut search_end = start;
+    while let Some(rs) = xml[..search_end].rfind("<w:r") {
+        let after = xml.as_bytes().get(rs + 4).copied();
+        if matches!(after, Some(b' ' | b'>' | b'\t' | b'\r' | b'\n')) {
+            let re = element_end(xml, "w:r", rs);
+            if re >= end {
+                let r_inner = body_inner_start(xml, rs, re);
+                return Some(direct_child(xml, "w:rPr", r_inner, re).unwrap_or(""));
+            }
+        }
+        search_end = rs;
+    }
+    None
+}
+
+/// Remove all direct child `<tag ...>` elements from an XML fragment.
+fn strip_direct_child(inner: &str, tag: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut pos = 0;
+    while pos < inner.len() {
+        if let Some((s, e)) = direct_child_range(inner, tag, pos, inner.len()) {
+            out.push_str(&inner[pos..s]);
+            pos = e;
+        } else {
+            out.push_str(&inner[pos..]);
+            break;
+        }
+    }
+    out
+}
+
+/// Extract only font-family and font-size children (`w:rFonts`, `w:sz`, `w:szCs`) from a `<w:rPr>`,
+/// so fallback formatting from sibling cells/paragraphs does not leak bold, underline, or colors.
+fn extract_font_only_rpr(rpr: &str) -> String {
+    if rpr.is_empty() {
+        return String::new();
+    }
+    let gt = match rpr.find('>') {
+        Some(g) => g,
+        None => return String::new(),
+    };
+    if gt > 0 && rpr.as_bytes()[gt - 1] == b'/' {
+        return String::new();
+    }
+    let end = rpr.rfind("</w:rPr>").unwrap_or(rpr.len());
+    let from = (gt + 1).min(end);
+    let mut kept = String::new();
+    if let Some(rf) = direct_child(rpr, "w:rFonts", from, end) {
+        kept.push_str(rf);
+    }
+    if let Some(sz) = direct_child(rpr, "w:sz", from, end) {
+        kept.push_str(sz);
+    }
+    if let Some(sz_cs) = direct_child(rpr, "w:szCs", from, end) {
+        kept.push_str(sz_cs);
+    }
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!("<w:rPr>{kept}</w:rPr>")
+    }
+}
+
+/// Merge a `FillFont` override into an existing `<w:rPr>` (preserving bold, color, etc. and ECMA-376 order).
+pub fn merge_rpr(base_rpr: &str, font: &FillFont) -> String {
+    if !font.is_active() {
+        return base_rpr.to_string();
+    }
+    let mut inner = if base_rpr.is_empty() {
+        String::new()
+    } else if let Some(gt) = base_rpr.find('>') {
+        if gt > 0 && base_rpr.as_bytes()[gt - 1] == b'/' {
+            String::new()
+        } else {
+            let end = base_rpr.rfind("</w:rPr>").unwrap_or(base_rpr.len());
+            base_rpr[(gt + 1).min(end)..end].to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    if let Some(name) = font.effective_name() {
+        inner = strip_direct_child(&inner, "w:rFonts");
+        let esc = xml_escape(name);
+        let rfonts = format!(r#"<w:rFonts w:ascii="{esc}" w:hAnsi="{esc}" w:eastAsia="{esc}" w:cs="{esc}"/>"#);
+        let insert_at = direct_child_range(&inner, "w:rStyle", 0, inner.len()).map(|(_, e)| e).unwrap_or(0);
+        inner.insert_str(insert_at, &rfonts);
+    }
+
+    if let Some(pt) = font.effective_size() {
+        inner = strip_direct_child(&inner, "w:sz");
+        inner = strip_direct_child(&inner, "w:szCs");
+        let hp = (pt * 2.0).round().clamp(2.0, 400.0) as u32;
+        let sz_xml = format!(r#"<w:sz w:val="{hp}"/><w:szCs w:val="{hp}"/>"#);
+        const POST_SZ_TAGS: &[&str] = &[
+            "w:highlight",
+            "w:u",
+            "w:effect",
+            "w:bdr",
+            "w:shd",
+            "w:fitText",
+            "w:vertAlign",
+            "w:rtl",
+            "w:cs",
+            "w:em",
+            "w:lang",
+            "w:eastAsianLayout",
+            "w:specVanish",
+            "w:oMath",
+            "w:rPrChange",
+        ];
+        let insert_at = POST_SZ_TAGS
+            .iter()
+            .filter_map(|t| direct_child_range(&inner, t, 0, inner.len()).map(|(s, _)| s))
+            .min()
+            .unwrap_or(inner.len());
+        inner.insert_str(insert_at, &sz_xml);
+    }
+
+    format!("<w:rPr>{inner}</w:rPr>")
+}
+
+fn para_rpr<'a>(xml: &'a str, ps: usize, pe: usize, last_run: bool) -> &'a str {
+    let gt = match xml[ps..pe].find('>') {
+        Some(g) => ps + g,
+        None => return "",
+    };
+    if gt > ps && xml.as_bytes()[gt - 1] == b'/' {
+        return "";
+    }
+    let inner_start = (gt + 1).min(pe);
+    let (p_pr, after_ppr) = match direct_child_range(xml, "w:pPr", inner_start, pe) {
+        Some((s, e)) => (&xml[s..e], e),
+        None => ("", inner_start),
+    };
+    if last_run {
+        last_run_rpr(xml, p_pr, after_ppr, pe)
+    } else {
+        run_rpr(xml, p_pr, after_ppr, pe)
+    }
+}
+
+fn cell_rpr<'a>(xml: &'a str, cs: usize, ce: usize) -> &'a str {
+    let gt = match xml[cs..ce].find('>') {
+        Some(g) => cs + g,
+        None => return "",
+    };
+    if gt > cs && xml.as_bytes()[gt - 1] == b'/' {
+        return "";
+    }
+    let inner_start = (gt + 1).min(ce);
+    if let Some((ps, pe)) = direct_child_range(xml, "w:p", inner_start, ce) {
+        return para_rpr(xml, ps, pe, false);
+    }
+    ""
+}
+
+fn is_heading_para(p_xml: &str) -> bool {
+    let st = parse_para_style(p_xml);
+    st.bold && st.font_size.is_some_and(|s| s >= 16.0)
+}
+
+fn tally_font_rpr(counts: &mut Vec<(String, usize)>, rpr: &str) {
+    let f = extract_font_only_rpr(rpr);
+    if f.is_empty() {
+        return;
+    }
+    if let Some(entry) = counts.iter_mut().find(|(k, _)| *k == f) {
+        entry.1 += 1;
+    } else {
+        counts.push((f, 1));
+    }
+}
+
+/// Predominant font-only `<w:rPr>` across the document body (skipping headings/titles).
+fn doc_default_font_rpr(xml: &str) -> String {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for (is_tbl, s, e) in blocks_ranges(xml) {
+        if !is_tbl && !is_heading_para(&xml[s..e]) {
+            tally_font_rpr(&mut counts, para_rpr(xml, s, e, false));
+        }
+    }
+    if counts.is_empty() {
+        for (is_tbl, s, e) in blocks_ranges(xml) {
+            if is_tbl {
+                for row in table_cells(xml, s, e) {
+                    for (cs, ce) in row {
+                        tally_font_rpr(&mut counts, cell_rpr(xml, cs, ce));
+                    }
+                }
+            }
+        }
+    }
+    counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k).unwrap_or_default()
+}
+
+/// Font-only `<w:rPr>` of the last styled body paragraph, falling back to the document default.
+fn last_para_font_rpr(xml: &str) -> String {
+    for (is_tbl, s, e) in blocks_ranges(xml).into_iter().rev() {
+        if !is_tbl && !is_heading_para(&xml[s..e]) {
+            let f = extract_font_only_rpr(para_rpr(xml, s, e, true));
+            if !f.is_empty() {
+                return f;
+            }
+        }
+    }
+    doc_default_font_rpr(xml)
+}
+
+/// Fallback font-only `<w:rPr>` for an unstyled empty table cell: same column -> same row -> table -> doc.
+fn table_fallback_font_rpr(xml: &str, rows: &[Vec<(usize, usize)>], ri: usize, ci: usize) -> String {
+    let cell_font = |r: usize, c: usize| -> Option<String> {
+        let &(cs, ce) = rows.get(r)?.get(c)?;
+        let f = extract_font_only_rpr(cell_rpr(xml, cs, ce));
+        (!f.is_empty()).then_some(f)
+    };
+    // 1. Same column, non-header rows (closest first)
+    for dist in 1..rows.len() {
+        if let Some(r) = ri.checked_sub(dist)
+            && r > 0
+            && let Some(f) = cell_font(r, ci)
+        {
+            return f;
+        }
+        if ri + dist < rows.len()
+            && let Some(f) = cell_font(ri + dist, ci)
+        {
+            return f;
+        }
+    }
+    // 2. Same row, other columns (closest first)
+    if let Some(row) = rows.get(ri) {
+        for dist in 1..row.len() {
+            if let Some(c) = ci.checked_sub(dist)
+                && let Some(f) = cell_font(ri, c)
+            {
+                return f;
+            }
+            if ci + dist < row.len()
+                && let Some(f) = cell_font(ri, ci + dist)
+            {
+                return f;
+            }
+        }
+    }
+    // 3. Any other non-header cell in this table
+    for (r, row) in rows.iter().enumerate().skip(1) {
+        for c in 0..row.len() {
+            if (r, c) != (ri, ci)
+                && let Some(f) = cell_font(r, c)
+            {
+                return f;
+            }
+        }
+    }
+    // 4. Header row (same column first, then any column)
+    if ri != 0
+        && let Some(f) = cell_font(0, ci)
+    {
+        return f;
+    }
+    if let Some(row0) = rows.first() {
+        for c in 0..row0.len() {
+            if (0, c) != (ri, ci)
+                && let Some(f) = cell_font(0, c)
+            {
+                return f;
+            }
+        }
+    }
+    // 5. Document default
+    doc_default_font_rpr(xml)
+}
+
 /// Replace text across runs; returns (new xml, count)
+#[cfg(test)]
 pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
+    replace_text_with_font(xml, find, value, &FillFont::default())
+}
+
+/// Replace text across runs, optionally applying a custom `FillFont` to the inserted text.
+pub fn replace_text_with_font(xml: &str, find: &str, value: &str, font: &FillFont) -> (String, usize) {
     if find.is_empty() {
         return (xml.to_string(), 0);
     }
@@ -734,6 +1048,7 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
         start: usize,
         end: usize,
         text: String,
+        segs: Vec<(String, bool)>,
         is_wt: bool,
         sep_before: bool,
         modified: bool,
@@ -743,10 +1058,13 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
     for cap in TOKEN_RE.captures_iter(xml) {
         let m = cap.get(0).unwrap();
         let sep_before = !nodes.is_empty() && has_para_boundary(&xml[last..m.start()]);
+        let txt = token_text(&cap);
+        let segs = if txt.is_empty() { vec![] } else { vec![(txt.clone(), false)] };
         nodes.push(Node {
             start: m.start(),
             end: m.end(),
-            text: token_text(&cap),
+            text: txt,
+            segs,
             is_wt: cap.get(1).is_some(),
             sep_before,
             modified: false,
@@ -774,17 +1092,25 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
         let i = (0..nodes.len()).find(|&k| offs[k] <= s && s < offs[k] + nodes[k].text.len());
         let j = (0..nodes.len()).find(|&k| offs[k] < e && e <= offs[k] + nodes[k].text.len());
         let (Some(i), Some(j)) = (i, j) else { break };
-        let head = nodes[i].text[..s - offs[i]].to_string();
-        let tail = nodes[j].text[e - offs[j]..].to_string();
+        let (mut head_segs, _) = split_segs_at(&nodes[i].segs, s - offs[i]);
+        let (_, tail_segs) = split_segs_at(&nodes[j].segs, e - offs[j]);
+        if !value.is_empty() {
+            head_segs.push((value.to_string(), true));
+        }
         if i == j {
-            nodes[i].text = format!("{head}{value}{tail}");
+            head_segs.extend(tail_segs);
+            nodes[i].segs = head_segs;
+            nodes[i].text = segs_text(&nodes[i].segs);
         } else {
-            nodes[i].text = format!("{head}{value}");
+            nodes[i].segs = head_segs;
+            nodes[i].text = segs_text(&nodes[i].segs);
             for k in i + 1..j {
+                nodes[k].segs.clear();
                 nodes[k].text.clear();
                 nodes[k].modified = true;
             }
-            nodes[j].text = tail;
+            nodes[j].segs = tail_segs;
+            nodes[j].text = segs_text(&nodes[j].segs);
             nodes[j].modified = true;
         }
         nodes[i].modified = true;
@@ -794,12 +1120,33 @@ pub fn replace_text(xml: &str, find: &str, value: &str) -> (String, usize) {
     if count == 0 {
         return (xml.to_string(), 0);
     }
+    let custom_font = font.is_active();
     let mut out = String::with_capacity(xml.len() + 64);
     let mut pos = 0;
     for n in &nodes {
         out.push_str(&xml[pos..n.start]);
         if n.modified {
-            if n.is_wt || !n.text.is_empty() {
+            let has_rep = custom_font && n.segs.iter().any(|(t, r)| *r && !t.is_empty());
+            if has_rep && let Some(orig_rpr) = enclosing_run_rpr(xml, n.start, n.end) {
+                let new_rpr = merge_rpr(orig_rpr, font);
+                for (seg_text, is_rep) in &n.segs {
+                    if seg_text.is_empty() {
+                        continue;
+                    }
+                    if *is_rep {
+                        out.push_str("</w:r><w:r>");
+                        out.push_str(&new_rpr);
+                        out.push_str("<w:t xml:space=\"preserve\">");
+                        out.push_str(&run_text_markup(seg_text));
+                        out.push_str("</w:t></w:r><w:r>");
+                        out.push_str(orig_rpr);
+                    } else {
+                        out.push_str("<w:t xml:space=\"preserve\">");
+                        out.push_str(&run_text_markup(seg_text));
+                        out.push_str("</w:t>");
+                    }
+                }
+            } else if n.is_wt || !n.text.is_empty() {
                 out.push_str("<w:t xml:space=\"preserve\">");
                 out.push_str(&run_text_markup(&n.text));
                 out.push_str("</w:t>");
@@ -829,8 +1176,35 @@ fn run_rpr<'a>(xml: &'a str, p_pr: &'a str, after_ppr: usize, pe: usize) -> &'a 
     ""
 }
 
+fn last_run_rpr<'a>(xml: &'a str, p_pr: &'a str, after_ppr: usize, pe: usize) -> &'a str {
+    let mut last_found = "";
+    let mut pos = after_ppr;
+    while let Some((rs, re)) = direct_child_range(xml, "w:r", pos, pe) {
+        let r_inner = body_inner_start(xml, rs, re);
+        if let Some(rpr) = direct_child(xml, "w:rPr", r_inner, re) {
+            last_found = rpr;
+        }
+        pos = re;
+    }
+    if !last_found.is_empty() {
+        return last_found;
+    }
+    run_rpr(xml, p_pr, after_ppr, pe)
+}
+
 /// Set table cell text (1-based table/row/col), keeping cell/paragraph/font formatting
 pub fn set_table_cell(xml: &str, t: usize, r: usize, c: usize, value: &str) -> Result<String, String> {
+    set_table_cell_with_font(xml, t, r, c, value, &FillFont::default())
+}
+
+pub fn set_table_cell_with_font(
+    xml: &str,
+    t: usize,
+    r: usize,
+    c: usize,
+    value: &str,
+    font: &FillFont,
+) -> Result<String, String> {
     let ti = t.checked_sub(1).ok_or_else(|| trf("文档中没有第 {} 个表格", &[&t]))?;
     let ri = r.checked_sub(1).ok_or_else(|| trf("表格 {} 没有第 {} 行", &[&t, &r]))?;
     let ci = c.checked_sub(1).ok_or_else(|| trf("表格 {} 第 {} 行没有第 {} 列", &[&t, &r, &c]))?;
@@ -865,8 +1239,14 @@ pub fn set_table_cell(xml: &str, t: usize, r: usize, c: usize, value: &str) -> R
         }
         (xml[cs..=gt].to_string(), tc_pr, p_pr, r_pr)
     };
+    let base_rpr = if !r_pr.is_empty() {
+        r_pr.to_string()
+    } else {
+        table_fallback_font_rpr(xml, &rows, ri, ci)
+    };
+    let final_rpr = merge_rpr(&base_rpr, font);
     let new_cell = format!(
-        "{open_tag}{tc_pr}<w:p>{p_pr}<w:r>{r_pr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+        "{open_tag}{tc_pr}<w:p>{p_pr}<w:r>{final_rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
         run_text_markup(value)
     );
     Ok(format!("{}{}{}", &xml[..cs], new_cell, &xml[ce..]))
@@ -874,6 +1254,10 @@ pub fn set_table_cell(xml: &str, t: usize, r: usize, c: usize, value: &str) -> R
 
 /// Replace paragraph text (0-based top-level body block index), keeping paragraph and first-run formatting
 pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String, String> {
+    set_paragraph_with_font(xml, block_idx, value, &FillFont::default())
+}
+
+pub fn set_paragraph_with_font(xml: &str, block_idx: usize, value: &str, font: &FillFont) -> Result<String, String> {
     let blocks = blocks_ranges(xml);
     let &(is_tbl, ps, pe) = blocks
         .get(block_idx)
@@ -897,8 +1281,14 @@ pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String,
     let new_para = if value.is_empty() {
         format!("{open_tag}{p_pr}</w:p>")
     } else {
+        let base_rpr = if !r_pr.is_empty() {
+            r_pr.to_string()
+        } else {
+            doc_default_font_rpr(xml)
+        };
+        let final_rpr = merge_rpr(&base_rpr, font);
         format!(
-            "{open_tag}{p_pr}<w:r>{r_pr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            "{open_tag}{p_pr}<w:r>{final_rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
             run_text_markup(value)
         )
     };
@@ -906,7 +1296,12 @@ pub fn set_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String,
 }
 
 /// Append text to the end of an existing paragraph (0-based top-level body block index), preserving existing runs & formatting
+#[cfg(test)]
 pub fn append_to_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<String, String> {
+    append_to_paragraph_with_font(xml, block_idx, value, &FillFont::default())
+}
+
+pub fn append_to_paragraph_with_font(xml: &str, block_idx: usize, value: &str, font: &FillFont) -> Result<String, String> {
     if value.is_empty() {
         return Ok(xml.to_string());
     }
@@ -921,8 +1316,10 @@ pub fn append_to_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<S
     let self_closing = gt > ps && xml.as_bytes()[gt - 1] == b'/';
     if self_closing {
         let open_tag = format!("{}>", xml[ps..gt - 1].trim_end());
+        let base_rpr = doc_default_font_rpr(xml);
+        let final_rpr = merge_rpr(&base_rpr, font);
         let new_para = format!(
-            "{open_tag}<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            "{open_tag}<w:r>{final_rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
             run_text_markup(value)
         );
         return Ok(format!("{}{}{}", &xml[..ps], new_para, &xml[pe..]));
@@ -932,20 +1329,34 @@ pub fn append_to_paragraph(xml: &str, block_idx: usize, value: &str) -> Result<S
         Some((s, e)) => (&xml[s..e], e),
         None => ("", inner_start),
     };
-    let r_pr = run_rpr(xml, p_pr, after_ppr, pe);
+    let r_pr = last_run_rpr(xml, p_pr, after_ppr, pe);
+    let base_rpr = if !r_pr.is_empty() {
+        r_pr.to_string()
+    } else {
+        doc_default_font_rpr(xml)
+    };
+    let final_rpr = merge_rpr(&base_rpr, font);
     let close_tag = "</w:p>";
     let insert_at = xml[ps..pe]
         .rfind(close_tag)
         .map(|rel| ps + rel)
         .unwrap_or(pe);
-    let run = format!("<w:r>{r_pr}<w:t xml:space=\"preserve\">{}</w:t></w:r>", run_text_markup(value));
+    let run = format!("<w:r>{final_rpr}<w:t xml:space=\"preserve\">{}</w:t></w:r>", run_text_markup(value));
     Ok(format!("{}{}{}", &xml[..insert_at], run, &xml[insert_at..]))
 }
 
 pub fn append_paragraphs(xml: &str, value: &str) -> String {
+    append_paragraphs_with_font(xml, value, &FillFont::default())
+}
+
+pub fn append_paragraphs_with_font(xml: &str, value: &str, font: &FillFont) -> String {
+    let base_rpr = last_para_font_rpr(xml);
+    let final_rpr = merge_rpr(&base_rpr, font);
     let mut paras = String::new();
     for line in value.replace("\r\n", "\n").split('\n') {
-        paras.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
+        paras.push_str("<w:p><w:r>");
+        paras.push_str(&final_rpr);
+        paras.push_str("<w:t xml:space=\"preserve\">");
         paras.push_str(&run_text_markup(line));
         paras.push_str("</w:t></w:r></w:p>");
     }
@@ -972,7 +1383,7 @@ pub fn append_paragraphs(xml: &str, value: &str) -> String {
 /// Write mappings into Word at out_path. Returns a result note per mapping.
 #[allow(dead_code)]
 pub fn fill(src: &Path, out_path: &Path, mappings: &[Mapping]) -> Result<Vec<String>, String> {
-    fill_with_edits(src, out_path, mappings, None)
+    fill_with_edits(src, out_path, mappings, None, &FillFont::default())
 }
 
 /// Write direct inline edits and mappings into Word at out_path. Returns a result note per action/mapping.
@@ -981,6 +1392,7 @@ pub fn fill_with_edits(
     out_path: &Path,
     mappings: &[Mapping],
     edits: Option<&DirectEdits>,
+    font: &FillFont,
 ) -> Result<Vec<String>, String> {
     let mut zip = read_zip(src)?;
     let names: Vec<String> = zip.file_names().map(|s| s.to_string()).collect();
@@ -1034,7 +1446,7 @@ pub fn fill_with_edits(
             FillKind::WordReplace => {
                 let mut total = 0;
                 for (_, x) in contents.iter_mut() {
-                    let (nx, n) = replace_text(x, &m.target, &m.value);
+                    let (nx, n) = replace_text_with_font(x, &m.target, &m.value, font);
                     if n > 0 {
                         *x = nx;
                         total += n;
@@ -1053,7 +1465,7 @@ pub fn fill_with_edits(
                 };
                 let doc = contents.iter_mut().find(|(n, _)| n == "word/document.xml");
                 if let Some((_, x)) = doc {
-                    match set_table_cell(x, t, r, c, &m.value) {
+                    match set_table_cell_with_font(x, t, r, c, &m.value, font) {
                         Ok(nx) => {
                             *x = nx;
                             report.push(trf("✔ 表格{} 第{}行第{}列", &[&t, &r, &c]));
@@ -1069,9 +1481,9 @@ pub fn fill_with_edits(
                 };
                 if let Some((_, x)) = contents.iter_mut().find(|(n, _)| n == "word/document.xml") {
                     let res = if append {
-                        append_to_paragraph(x, idx - 1, &m.value)
+                        append_to_paragraph_with_font(x, idx - 1, &m.value, font)
                     } else {
-                        set_paragraph(x, idx - 1, &m.value)
+                        set_paragraph_with_font(x, idx - 1, &m.value, font)
                     };
                     match res {
                         Ok(nx) => {
@@ -1088,7 +1500,7 @@ pub fn fill_with_edits(
             }
             FillKind::WordAppend => {
                 if let Some((_, x)) = contents.iter_mut().find(|(n, _)| n == "word/document.xml") {
-                    *x = append_paragraphs(x, &m.value);
+                    *x = append_paragraphs_with_font(x, &m.value, font);
                     report.push(tr("✔ 文末追加 1 条").to_string());
                 }
             }
@@ -1168,18 +1580,21 @@ pub fn replace_file(tmp: &Path, out_path: &Path) -> Result<(), String> {
 }
 
 /// Export text to a new Word document
-pub fn export_new(path: &Path, lines: &[(usize, &TextLine)]) -> Result<(), String> {
+pub fn export_new(path: &Path, lines: &[(usize, &TextLine)], font: &FillFont) -> Result<(), String> {
+    let hdr_rpr = merge_rpr(r#"<w:rPr><w:b/><w:color w:val="4F6BED"/></w:rPr>"#, font);
+    let ocr_rpr = merge_rpr(r#"<w:rPr><w:color w:val="444444"/></w:rPr>"#, font);
+    let norm_rpr = merge_rpr("", font);
     let mut body = String::new();
     let mut last_page = usize::MAX;
     for (page, l) in lines {
         if *page != last_page {
             last_page = *page;
             body.push_str(&format!(
-                "<w:p><w:pPr><w:spacing w:before=\"200\"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val=\"4F6BED\"/></w:rPr><w:t>{}</w:t></w:r></w:p>",
+                "<w:p><w:pPr><w:spacing w:before=\"200\"/></w:pPr><w:r>{hdr_rpr}<w:t>{}</w:t></w:r></w:p>",
                 trf("第 {} 页", &[&(page + 1)])
             ));
         }
-        let mark = if l.source == TextSource::Ocr { "<w:rPr><w:color w:val=\"444444\"/></w:rPr>" } else { "" };
+        let mark = if l.source == TextSource::Ocr { ocr_rpr.as_str() } else { norm_rpr.as_str() };
         body.push_str(&format!(
             "<w:p><w:r>{mark}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
             run_text_markup(&l.text)
@@ -1319,6 +1734,7 @@ mod tests {
             &out,
             &[Mapping { enabled: true, kind: FillKind::WordReplace, target: "{{who}}".into(), value: "World".into(), rule: String::new(), source_lines: vec![] }],
             Some(&edits),
+            &FillFont::default(),
         )
         .unwrap();
         assert_eq!(rep.len(), 2);
@@ -1334,7 +1750,7 @@ mod tests {
         // Save in-place (out_path == src) must succeed without losing src
         doc.edit_para(0, "In-place {{name}}".into());
         let edits2 = doc.pending_edits();
-        let rep2 = fill_with_edits(&src, &src, &[], Some(&edits2)).unwrap();
+        let rep2 = fill_with_edits(&src, &src, &[], Some(&edits2), &FillFont::default()).unwrap();
         assert_eq!(rep2.len(), 1);
         let reloaded = load(&src).unwrap();
         assert!(matches!(&reloaded.blocks[0], Block::Para { text, .. } if text == "In-place {{name}}"));
@@ -1346,6 +1762,7 @@ mod tests {
             &out_para_app,
             &[Mapping { enabled: true, kind: FillKind::WordPara, target: "1+".into(), value: " OK".into(), rule: String::new(), source_lines: vec![] }],
             None,
+            &FillFont::default(),
         )
         .unwrap();
         assert_eq!(rep_app.len(), 1);
@@ -1358,6 +1775,7 @@ mod tests {
             &out_para_rep,
             &[Mapping { enabled: true, kind: FillKind::WordPara, target: "1".into(), value: "Replaced".into(), rule: String::new(), source_lines: vec![] }],
             None,
+            &FillFont::default(),
         )
         .unwrap();
         assert_eq!(rep_rep.len(), 1);
@@ -1419,6 +1837,38 @@ mod tests {
         assert_eq!(inner_text_flat(&out_app), "Name: Alice");
         assert!(out_app.contains("<w:t>Name: </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space=\"preserve\">Alice</w:t></w:r></w:p>"));
     }
+
+    #[test]
+    fn fill_font_override_and_target_inheritance() {
+        // 1. merge_rpr strips theme font attrs, preserves bold/color/lang, keeps ECMA-376 order
+        let base = r#"<w:rPr><w:rStyle w:val="Strong"/><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia"/><w:b/><w:color w:val="FF0000"/><w:sz w:val="24"/><w:lang w:eastAsia="zh-CN"/></w:rPr>"#;
+        let custom = FillFont { custom: true, name: "宋体".into(), size: Some(10.5) };
+        let merged = merge_rpr(base, &custom);
+        assert!(merged.contains(r#"<w:rStyle w:val="Strong"/><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体" w:cs="宋体"/><w:b/><w:color w:val="FF0000"/><w:sz w:val="21"/><w:szCs w:val="21"/><w:lang w:eastAsia="zh-CN"/>"#));
+        assert!(!merged.contains("Theme"));
+
+        // 2. replace_text_with_font only styles the replaced segment, leaving surrounding text untouched
+        let rep_xml = r#"<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>姓名：{{name}} 先生</w:t></w:r></w:p>"#;
+        let (out_rep, n) = replace_text_with_font(rep_xml, "{{name}}", "张三", &custom);
+        assert_eq!(n, 1);
+        assert_eq!(inner_text_flat(&out_rep), "姓名：张三 先生");
+        assert!(out_rep.contains(r#"<w:t xml:space="preserve">姓名：</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="宋体" w:hAnsi="宋体" w:eastAsia="宋体" w:cs="宋体"/><w:b/><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t xml:space="preserve">张三</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> 先生</w:t>"#));
+
+        // 3. Follow target format: empty table cell inherits font+size (not bold/color) from sibling cell
+        let tbl = r#"<w:document><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:rPr><w:rFonts w:eastAsia="仿宋"/><w:b/><w:color w:val="0000FF"/><w:sz w:val="28"/></w:rPr><w:t>表头</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl></w:body></w:document>"#;
+        let out_follow = set_table_cell_with_font(tbl, 1, 1, 2, "内容", &FillFont::default()).unwrap();
+        assert!(out_follow.contains(r#"<w:rPr><w:rFonts w:eastAsia="仿宋"/><w:sz w:val="28"/></w:rPr><w:t xml:space="preserve">内容</w:t>"#));
+        assert!(!out_follow.contains(r#"<w:color w:val="0000FF"/></w:rPr><w:t xml:space="preserve">内容"#));
+
+        // 4. Follow target format: append_paragraphs inherits document body font
+        let body = r#"<w:document><w:body><w:p><w:r><w:rPr><w:rFonts w:eastAsia="楷体"/><w:sz w:val="24"/></w:rPr><w:t>正文</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let out_app = append_paragraphs_with_font(body, "追加行", &FillFont::default());
+        assert!(out_app.contains(r#"<w:p><w:r><w:rPr><w:rFonts w:eastAsia="楷体"/><w:sz w:val="24"/></w:rPr><w:t xml:space="preserve">追加行</w:t></w:r></w:p><w:sectPr/>"#));
+
+        // 5. Custom font on append_paragraphs overrides inherited font
+        let out_app_custom = append_paragraphs_with_font(body, "自定义行", &FillFont { custom: true, name: "微软雅黑".into(), size: None });
+        assert!(out_app_custom.contains(r#"<w:rFonts w:ascii="微软雅黑" w:hAnsi="微软雅黑" w:eastAsia="微软雅黑" w:cs="微软雅黑"/><w:sz w:val="24"/>"#));
+    }
 }
 
 #[cfg(test)]
@@ -1473,7 +1923,7 @@ mod e2e {
             m(FillKind::ExcelCell, "不存在!A1", "x"),
         ];
         let xout = std::path::PathBuf::from(format!("{dir}/filled.xlsx"));
-        for l in crate::xlsx::fill(&xsrc, &xout, &xm, 0, true).unwrap() {
+        for l in crate::xlsx::fill(&xsrc, &xout, &xm, 0, true, &FillFont::default()).unwrap() {
             println!("{l}");
         }
         let x = crate::xlsx::load(&xout).unwrap();

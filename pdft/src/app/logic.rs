@@ -773,6 +773,7 @@ impl App {
         let t = Template {
             name: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             mappings: self.mappings.clone(),
+            font: Some(self.prefs.fill_font.clone()),
         };
         match serde_json::to_string_pretty(&t).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
             Ok(_) => {
@@ -787,6 +788,9 @@ impl App {
         let s = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
         let t: Template = serde_json::from_str(&s).map_err(|e| trf("模板格式错误：{}", &[&e]))?;
         self.mappings = t.mappings;
+        if let Some(font) = t.font {
+            self.prefs.fill_font = font;
+        }
         self.active = None;
         self.pending_target = None;
         self.normalize_mapping_kinds();
@@ -862,9 +866,9 @@ impl App {
         let result = match t {
             Target::Word { doc, .. } => {
                 let edits = doc.pending_edits();
-                docx::fill_with_edits(&src, &out, &self.mappings, Some(&edits))
+                docx::fill_with_edits(&src, &out, &self.mappings, Some(&edits), &self.prefs.fill_font)
             }
-            Target::Excel { sheet, .. } => xlsx::fill(&src, &out, &self.mappings, *sheet, self.prefs.numeric),
+            Target::Excel { sheet, .. } => xlsx::fill(&src, &out, &self.mappings, *sheet, self.prefs.numeric, &self.prefs.fill_font),
         };
         match result {
             Ok(mut lines) => {
@@ -928,8 +932,8 @@ impl App {
         let refs: Vec<(usize, &TextLine)> = lines.iter().map(|(p, l)| (*p, l)).collect();
         let r = match kind {
             "txt" => std::fs::write(&path, lines.iter().map(|(_, l)| l.text.as_str()).collect::<Vec<_>>().join("\r\n")).map_err(|e| e.to_string()),
-            "docx" => docx::export_new(&path, &refs),
-            _ => xlsx::export_new(&path, &refs),
+            "docx" => docx::export_new(&path, &refs, &self.prefs.fill_font),
+            _ => xlsx::export_new(&path, &refs, &self.prefs.fill_font),
         };
         match r {
             Ok(_) => self.toast_file(format!("{}\n{}", trf("已导出 {} 行", &[&lines.len()]), file_name(&path)), path, now),

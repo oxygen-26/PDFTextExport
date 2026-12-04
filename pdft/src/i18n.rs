@@ -414,6 +414,23 @@ static TABLE: &[[&str; 3]] = &[
     ["模板已载入：{}", "Template loaded: {}", "テンプレート読込完了：{}"],
     ["已自动套用模板：{}", "Template applied automatically: {}", "テンプレートを自動適用：{}"],
     ["自动套用模板失败：{}", "Could not apply the template automatically: {}", "テンプレートの自動適用に失敗：{}"],
+    // ---- Fill font
+    ["填入字体", "Fill font", "入力フォント"],
+    ["填入字体：{}", "Fill font: {}", "入力フォント：{}"],
+    ["填入字体：跟随目标文档格式", "Fill font: match target document", "入力フォント：入力先文書の書式に合わせる"],
+    ["跟随格式", "Match doc", "書式に合わせる"],
+    ["跟随目标", "Match target", "入力先に合わせる"],
+    ["跟随目标格式", "Match target format", "入力先の書式に合わせる"],
+    ["自定义", "Custom", "カスタム"],
+    ["自定义字体", "Custom font", "カスタムフォント"],
+    ["保留目标文档原有字体与字号；空白位置自动继承周边格式。", "Keeps the target document's font and size; blank positions inherit nearby formatting.", "入力先文書のフォントとサイズを維持します。空欄は周辺の書式を自動継承します。"],
+    ["字体", "Font", "フォント"],
+    ["沿用目标字体", "Keep target font", "入力先フォントを維持"],
+    ["输入或选择字体（留空跟随目标）", "Type or pick a font (blank = match target)", "フォントを入力または選択（空欄は入力先に合わせる）"],
+    ["未匹配到系统字体，将直接使用输入的名称", "No matching system font; the typed name will be used directly", "システムフォントに一致なし（入力した名前をそのまま使用）"],
+    ["字号", "Size", "サイズ"],
+    ["沿用目标字号", "Keep target size", "入力先サイズを維持"],
+    ["自定义字号", "Custom size", "カスタムサイズ"],
 ];
 
 #[cfg(test)]

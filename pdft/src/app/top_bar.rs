@@ -252,6 +252,23 @@ impl App {
                         });
                         ui.separator();
                         ui.checkbox(&mut self.prefs.numeric, tr("Excel：数字按数值写入"));
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            setting_label(ui, tr("填入字体"));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                segmented(
+                                    ui,
+                                    "settings_fill_font_mode",
+                                    &mut self.prefs.fill_font.custom,
+                                    &[(false, None, tr("跟随目标")), (true, None, tr("自定义"))],
+                                    false,
+                                    dark,
+                                );
+                            });
+                        });
+                        if self.prefs.fill_font.custom {
+                            self.fill_font_custom_inputs(ui, "settings_font");
+                        }
                     });
 
                     ui.add_space(10.0);

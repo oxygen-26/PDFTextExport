@@ -115,11 +115,67 @@ pub struct Mapping {
     pub source_lines: Vec<(usize, usize)>,
 }
 
+/// Font settings applied when filling into Word / Excel (or exporting new files).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FillFont {
+    /// false = follow target document's format; true = override with custom font / size
+    pub custom: bool,
+    /// Font family name (e.g. "宋体", "微软雅黑", "Arial"); empty = keep target font family
+    pub name: String,
+    /// Font size in pt (e.g. Some(10.5)); None = keep target font size
+    pub size: Option<f32>,
+}
+
+impl FillFont {
+    pub fn effective_name(&self) -> Option<&str> {
+        if !self.custom {
+            return None;
+        }
+        let n = self.name.trim();
+        (!n.is_empty()).then_some(n)
+    }
+
+    pub fn effective_size(&self) -> Option<f32> {
+        if !self.custom {
+            return None;
+        }
+        self.size.filter(|&s| s.is_finite() && (1.0..=200.0).contains(&s))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.effective_name().is_some() || self.effective_size().is_some()
+    }
+
+    /// Short display label when a custom font/size is active, e.g. "宋体 10.5pt"
+    pub fn summary(&self) -> Option<String> {
+        let name = self.effective_name();
+        let size = self.effective_size().map(format_pt);
+        match (name, size) {
+            (Some(n), Some(s)) => Some(format!("{n} {s}pt")),
+            (Some(n), None) => Some(n.to_string()),
+            (None, Some(s)) => Some(format!("{s}pt")),
+            (None, None) => None,
+        }
+    }
+}
+
+pub fn format_pt(pt: f32) -> String {
+    let rounded = (pt * 2.0).round() / 2.0;
+    if (rounded - rounded.round()).abs() < 1e-3 {
+        format!("{}", rounded.round() as i32)
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
 /// Saveable/loadable fill template
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
     pub mappings: Vec<Mapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<FillFont>,
 }
 
 /// Excel column number (1-based) to letters
@@ -213,5 +269,26 @@ mod tests {
         assert_eq!(parse_para_target(" 12+ "), Some((12, true)));
         assert_eq!(parse_para_target("0"), None);
         assert_eq!(parse_para_target("abc"), None);
+    }
+
+    #[test]
+    fn fill_font_and_template_compat() {
+        let def = FillFont::default();
+        assert!(!def.is_active());
+        assert_eq!(def.summary(), None);
+
+        let custom = FillFont { custom: true, name: " 宋体 ".into(), size: Some(10.5) };
+        assert!(custom.is_active());
+        assert_eq!(custom.effective_name(), Some("宋体"));
+        assert_eq!(custom.effective_size(), Some(10.5));
+        assert_eq!(custom.summary().as_deref(), Some("宋体 10.5pt"));
+
+        let size_only = FillFont { custom: true, name: String::new(), size: Some(12.0) };
+        assert_eq!(size_only.summary().as_deref(), Some("12pt"));
+
+        // Old templates without `font` field must deserialize cleanly
+        let old_json = r#"{"name":"legacy","mappings":[]}"#;
+        let t: Template = serde_json::from_str(old_json).unwrap();
+        assert!(t.font.is_none());
     }
 }

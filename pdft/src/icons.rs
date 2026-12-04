@@ -37,6 +37,7 @@ pub enum Icon {
     Zap,
     PanelRight,
     License,
+    Font,
 }
 
 #[inline]
@@ -311,6 +312,10 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(vec![p(8.5, 11.0), p(11.5, 11.0)]);
             circle(p(15.5, 14.5), 3.0);
             line(vec![p(13.8, 17.0), p(13.2, 21.5), p(15.5, 20.2), p(17.8, 21.5), p(17.2, 17.0)]);
+        }
+        Icon::Font => {
+            line(vec![p(5.5, 19.5), p(12.0, 4.5), p(18.5, 19.5)]);
+            line(vec![p(8.0, 14.5), p(16.0, 14.5)]);
         }
     }
 }
